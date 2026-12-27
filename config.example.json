@@ -1,0 +1,13 @@
+{
+  "port": 8765,
+  "content_port": 8766,
+  "language": "auto",
+  "projects": {
+    "项目 A": {"color": "#346692"},
+    "项目 B": {"color": "#936224"}
+  },
+  "members": {
+    "成员 1": {"color": "#267565"},
+    "成员 2": {"color": "#854e86"}
+  }
+}

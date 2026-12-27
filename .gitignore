@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+
+# Personal data, if REVIEW_DESK_HOME points here
+events.jsonl*
+write.lock
+config.json
+.review-desk/

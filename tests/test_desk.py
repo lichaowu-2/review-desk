@@ -1,0 +1,756 @@
+import http.client
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+from urllib.parse import quote
+
+from review_desk import execute, main, parser
+from server import Server, serve
+from storage import BASE, Damaged, Store, listing, warnings
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name).resolve()
+        self.root = self.dir / "作品 space"
+        self.root.mkdir()
+        self.home = self.dir / "data"
+        self.store = Store(self.home)
+        self.servers = {}
+
+    def start(self, isolated=False):
+        server = Server(self.store, isolated, 0)
+        worker = threading.Thread(target=server.serve_forever, args=(0.02,))
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        self.servers[isolated] = server
+        return server
+
+    def request(self, path, data=None, isolated=False, **headers):
+        srv = self.servers.get(isolated) or self.start(isolated)
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        try:
+            if data is not None:
+                headers.setdefault("Origin", f"http://127.0.0.1:{srv.server_port}")
+                headers.setdefault("X-Review-Token", srv.token)
+            conn.request("POST" if data is not None else "GET", path,
+                         None if data is None else json.dumps(data).encode(), headers)
+            resp = conn.getresponse()
+            self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+            if isolated:
+                self.assertEqual(resp.getheader("Referrer-Policy"), "no-referrer")
+            return resp.status, resp.read(), resp.headers
+        finally:
+            conn.close()
+
+    def api(self, path, data=None, expect=200, **headers):
+        code, body, _ = self.request(path, data, **headers)
+        self.assertEqual(code, expect, body)
+        return json.loads(body)
+
+    def cli(self, *args):
+        return execute(self.store, parser().parse_args([*args,"--json"]))
+
+    def add(self, name="图 片.jpg", content=b"sample", *args):
+        p = self.root / name
+        p.write_bytes(content)
+        return self.cli("add", str(p), "--title", "测试 甲", *args)["id"]
+
+    def detail(self, rid="R-1"):
+        return self.api("/api/item/"+rid)
+
+    def write(self, op, rev, changes=None, expect=200, rid="R-1", uid=None, **headers):
+        self.keys = getattr(self, "keys", {})
+        if rid not in self.keys:
+            self.keys[rid] = self.store.snapshot()[0][rid]["key"]
+        payload = dict(id=rid, op=op, uid=uid or f"u{rev}-{op}", revision=rev, changes=changes or {}, key=self.keys[rid])
+        return self.api("/api/write", payload, expect, **headers)
+
+
+class DeskTest(Fixture):
+    def test_types_and_unicode(self):
+        for ext, kind in zip(("jpg","mp4","wav","html","svg","txt"),("image","video","audio","web","web","text")):
+            name = "文件 名."+ext
+            obj = self.detail(self.add(name))
+            self.assertEqual(obj["kind"],kind)
+            self.assertEqual(obj["title"],"测试 甲")
+            path = "/asset/"+obj["key"]+"/"+quote(name)
+            self.assertEqual(self.request(path,isolated=kind=="web")[:2],(200,b"sample"))
+            if kind == "web":
+                self.assertEqual(self.request(path)[0],404)
+        self.add("10.jpg")
+        self.add("2.jpg")
+        folder = self.detail(self.cli("add",str(self.root),"--title","目录")["id"])
+        self.assertEqual([f["name"] for f in folder["files"][:3]],["文件 名.txt","2.jpg","10.jpg"])
+        url = self.detail(self.cli("add","https://example.invalid","--title","URL")["id"])
+        self.assertEqual(url["status"],"url")
+        self.assertEqual(len(self.cli("list","--all")),10)
+        self.assertEqual(len(self.api("/api/items")["items"]),10)
+        with self.assertRaises(FileNotFoundError):
+            self.cli("add",str(self.root/"absent"),"--title","x")
+        with self.assertRaises(ValueError):
+            self.cli("add","ftp://example.invalid","--title","x")
+        for path in ("/","/app.js","/style.css","/strings.js"):
+            code, _, headers = self.request(path)
+            self.assertEqual(code,200)
+            self.assertEqual(headers["X-Frame-Options"],"DENY")
+
+    def test_draft_save_done_withdraw(self):
+        rid = self.add()
+        self.assertFalse(self.cli("list"))
+        self.assertTrue(self.cli("list","--pending"))
+        changes = {"whole":{"text":"草稿"}}
+        self.write("draft",0,changes)
+        self.assertTrue(self.cli("list")[0]["writing"])
+        for args in (("list",),("show",rid),("events",rid)):
+            self.assertNotIn("草稿",str(self.cli(*args)))
+        self.write("save",1)
+        self.assertIn("草稿",str(self.cli("list")))
+        self.cli("done",rid,"--revision","2")
+        self.assertFalse(self.cli("list"))
+        # A draft alone does not reopen a closed item. Finalizing it does.
+        self.write("draft",2,{"whole":{"text":"编辑中"}})
+        self.assertFalse(self.cli("list"))
+        row = self.cli("show",rid)
+        self.assertEqual(row["notes"],changes)
+        self.assertTrue(row["writing"])
+        self.write("return",3)
+        self.assertTrue(self.cli("list"))
+        self.assertEqual(self.detail()["notes"]["whole"]["text"],"编辑中")
+        self.write("approve",4,{"whole":None})
+        self.assertFalse(self.detail()["notes"])
+        self.cli("withdraw",rid,"--reason","重复")
+        self.assertFalse(self.cli("list","--all"))
+        self.assertTrue((self.root/"图 片.jpg").exists())
+        self.assertEqual(self.cli("events",rid,"--after","7")[0]["reason"],"重复")
+
+    def test_done_names_what_was_read(self):
+        rid = self.add()
+        self.write("return",0,{"whole":{"text":"first"}})
+        seen = str(self.cli("list")[0]["revision"])
+        self.write("save",1,{"n2":{"text":"second"}})
+        size = self.store.log.stat().st_size
+        with self.assertRaisesRegex(ValueError,"after revision 1.*show R-1"):
+            self.cli("done",rid,"--revision",seen)
+        for extra, message in (((),"needs --revision"),(("--revision","9"),"no revision 9"),
+                               (("--revision","-1"),"no revision -1")):
+            with self.assertRaisesRegex(ValueError,message):
+                self.cli("done",rid,*extra)
+        self.assertEqual(self.store.log.stat().st_size,size)
+        row = self.cli("list")[0]
+        self.assertIn("second",str(row["notes"]))
+        self.assertEqual(self.cli("show",rid)["revision"],row["revision"])
+        # A bare decision counts as well.
+        self.write("approve",2)
+        with self.assertRaisesRegex(ValueError,"after revision 2"):
+            self.cli("done",rid,"--revision",str(row["revision"]))
+        self.assertNotIn("draft_status",self.cli("done",rid,"--revision","3"))
+        self.assertFalse(self.cli("list"))
+
+    def test_done_with_draft(self):
+        rid = self.add()
+        self.write("return",0,{"whole":{"text":"first"}})
+        # Typing after the read must not keep the item open for ever.
+        self.write("draft",1,{"n2":{"text":"secret"}})
+        result = self.cli("done",rid,"--revision","1")
+        self.assertIn("draft remains",result["draft_status"])
+        self.assertNotIn("secret",str(result))
+        self.assertFalse(self.cli("list"))
+        self.write("save",2)
+        self.assertIn("secret",str(self.cli("list")[0]["notes"]))
+        # A draft seen as unfinished and finalized since is new feedback.
+        self.write("draft",3,{"n3":{"text":"third"}})
+        seen = self.cli("list")[0]["revision"]
+        self.write("save",4)
+        with self.assertRaisesRegex(ValueError,"after revision 4"):
+            self.cli("done",rid,"--revision",str(seen))
+
+    def test_add_says_what_is_not_shown(self):
+        self.assertNotIn("warnings",self.cli("add",str(self.root),"--title","empty"))
+        (self.root/"inner"/"deep").mkdir(parents=True)
+        (self.root/"inner"/"hidden.jpg").write_bytes(b"x")
+        (self.root/".git").mkdir()
+        (self.root/"a.pdf").write_bytes(b"x")
+        found = self.cli("add",str(self.root/"a.pdf"),"--title","pdf")
+        self.assertIn("cannot display this file type",str(found.get("warnings")))
+        found = self.cli("add",str(self.root),"--title","folder")
+        self.assertIn("cannot display: 1",found["warnings"][0])
+        self.assertIn("Subfolders not listed: 1",found["warnings"][1])
+        self.assertEqual(self.detail(found["id"])["subfolders"],["inner"])
+        self.store.cfg["language"] = "zh"
+        self.assertIn("1 个子文件夹",str(self.cli("add",str(self.root),"--title","folder")["warnings"]))
+
+    def test_network_references_are_not_touched(self):
+        page = self.root/"page.html"
+        refs = [r"\\share.invalid\s\a.png", r"/\share.invalid\s\b.png", "%5C%5Cshare.invalid%5Cs%5Cc.png", "//share.invalid/d.png"]
+        page.write_text("".join(f'<img src="{x}">' for x in refs) + '<img src="gone.png">',"utf8")
+        touched = []
+        resolve, is_file = Path.resolve, Path.is_file
+        def watch(real):
+            def call(path,*args,**kwargs):
+                touched.append(str(path))
+                return path if "share.invalid" in str(path) else real(path,*args,**kwargs)
+            return call
+        with mock.patch.object(Path,"resolve",watch(resolve)), mock.patch.object(Path,"is_file",watch(is_file)):
+            found = warnings(page)
+        self.assertFalse([x for x in touched if "share.invalid" in x])
+        self.assertEqual([x for x in found if x.startswith("External")],["External reference, not checked: "+x for x in refs])
+        self.assertIn("Missing: gone.png",found)
+
+    def test_log_has_no_names_of_other_files(self):
+        page, other = self.root/"page.html", self.root/"private name.txt"
+        page.write_text("<p>x</p>","utf8")
+        other.write_text("x","utf8")
+        rid = self.cli("add",str(page),"--title","page")["id"]
+        self.assertNotIn("private name",self.store.log.read_text("utf8"))
+        self.assertEqual(self.detail(rid)["status"],"ok")
+        # Records written by earlier versions hold the listing and still compare.
+        item = dict(self.store.snapshot()[0][rid],fingerprint=json.loads(json.dumps(listing(page,"web"))))
+        self.assertEqual(self.store.inspect(item)["status"],"ok")
+        other.write_text("changed","utf8")
+        self.assertEqual(self.store.inspect(item)["status"],"changed")
+        self.assertEqual(self.detail(rid)["status"],"changed")
+
+    def test_language_default(self):
+        self.assertEqual(self.store.cfg["language"],"auto")
+        self.add()
+        self.write("draft",0,{"whole":{"text":"x"}})
+        self.assertEqual(self.cli("list")[0]["draft_status"],"Draft in progress")
+
+    def test_demo_language(self):
+        self.home.mkdir()
+        for content, expected in ((None,"auto"),('{"language":"en"}',"en"),('{"language":"zh"}',"zh"),("{","auto")):
+            if content:
+                (self.home/"config.json").write_text(content,"utf8")
+            used = []
+            with mock.patch("review_desk.serve",lambda store,*a,**k: used.append(store.cfg["language"])), \
+                    mock.patch.object(sys,"argv",["review_desk.py","demo"]), \
+                    mock.patch.dict(os.environ,REVIEW_DESK_HOME=str(self.home)):
+                self.assertIsNone(main())
+            self.assertEqual(used,[expected])
+
+    def test_reject_and_limits(self):
+        self.add()
+        self.write("return",0,{"whole":{"text":"  "}},400)
+        self.write("draft",0,{"whole":{"text":"字"*100001}},400)
+        self.write("draft",0,{"whole":{"text":"字"*100000}})
+        self.write("return",1)
+        self.assertEqual(len(self.detail()["notes"]["whole"]["text"]),100000)
+
+    def test_chain(self):
+        rid = self.add("old.jpg",b"1","--project","p","--by","m","--ask","a")
+        self.write("return",0,{"whole":{"text":"old"}})
+        new = self.add("new.jpg",b"1","--prev",rid)
+        self.assertEqual(self.detail()["next"],new)
+        self.assertEqual(self.detail(new)["by"],"m")
+        self.write("save",1,{"whole":{"text":"later"}})
+        self.assertEqual(self.detail(new)["history"][0]["notes"]["whole"]["text"],"later")
+        self.assertEqual(len(self.cli("list","--all")),2)
+        with self.assertRaisesRegex(ValueError,new):
+            self.add("fork.jpg",b"1","--prev",rid)
+
+    def test_restart_dedup_conflict(self):
+        self.add()
+        changes = {"whole":{"text":"one"}}
+        self.write("draft",0,changes)
+        old = self.api("/api/session")["token"]
+        self.servers[False].shutdown()
+        self.start()
+        self.write("draft",0,changes,403,**{"X-Review-Token":old})
+        token = self.api("/api/session")["token"]
+        self.write("draft",0,changes,**{"X-Review-Token":token})
+        self.assertEqual(len(self.cli("events","R-1")),2)
+        error = self.write("draft",0,{"whole":{"text":"two"}},409,uid="other")
+        self.assertEqual(error["current"]["drafts"],changes)
+        self.write("save",1)
+        self.assertEqual(self.detail()["notes"],changes)
+
+    def test_concurrent_and_tail(self):
+        path = self.root/"并发.txt"
+        path.write_bytes(b"x")
+        cmd = [sys.executable,"-B",str(BASE/"review_desk.py"),"add",str(path),"--title","并发","--json"]
+        env = dict(os.environ,REVIEW_DESK_HOME=str(self.home))
+        procs = [subprocess.Popen(cmd,env=env,stdout=subprocess.PIPE) for _ in range(2)]
+        rows = [json.loads(p.communicate(timeout=20)[0]) for p in procs]
+        self.assertEqual({r["id"] for r in rows},{"R-1","R-2"})
+        with self.store.log.open("ab") as out:
+            out.write(b'{"number":3,"op":')
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(len(self.cli("list","--all")),2)
+            self.assertEqual(self.add(),"R-3")
+            self.assertEqual(len(self.cli("list","--all")),3)
+
+    def test_changed_moved(self):
+        self.home.mkdir()
+        def configure(root):
+            data = {"language":"zh","projects":{"p":{"root":str(root)}}}
+            (self.home/"config.json").write_text(json.dumps(data),"utf8")
+            self.store = Store(self.home)
+        configure(self.root)
+        rid = self.add("a.jpg",b"old","--project","p")
+        self.write("approve",0,{"whole":{"text":"OK"}})
+        new = self.dir/"new"
+        self.root.rename(new)
+        configure(new)
+        show = self.cli("show",rid)
+        self.assertEqual(show["path"],"a.jpg")
+        self.assertEqual(show["status"],"ok")
+        self.assertIn("OK",str(show["notes"]))
+        (new/"a.jpg").write_bytes(b"new")
+        self.servers[False].store = self.store
+        self.assertEqual(self.detail()["status"],"changed")
+        self.assertIn("登记以后",self.cli("show",rid)["warning"])
+
+    def test_paths(self):
+        self.add("demo.html",b'<img src="missing.png"><img src="../other"><a href="file:///z">')
+        page = self.detail()
+        self.assertEqual(len(page["warnings"]),4)
+        (self.root/".secret").write_bytes(b"x")
+        (self.dir/"other").write_bytes(b"x")
+        base = "/asset/"+page["key"]+"/"
+        for part in ("../other","%2e%2e/other",".secret","%5c..%5cother","","C:/x","demo.html:stream"):
+            self.assertEqual(self.request(base+part,isolated=True)[0],404)
+        self.add("a.html")
+        other = self.detail("R-2")
+        self.assertNotEqual(other["key"],page["key"])
+        self.assertEqual(self.request("/asset/"+("0"*48)+"/a.html",isolated=True)[0],404)
+        single = self.detail(self.add("single.jpg"))
+        self.add("another.jpg")
+        self.assertEqual(self.request("/asset/"+single["key"]+"/another.jpg")[0],404)
+
+    def test_link(self):
+        target = self.dir/"outside.txt"
+        target.write_bytes(b"private")
+        link = self.root/"linked"
+        outside = self.dir/"outside"
+        outside.mkdir()
+        target.rename(outside/"file.txt")
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(link))
+            self.addCleanup(link.rmdir)
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        self.assertTrue((link/"file.txt").is_file())
+        page = self.detail(self.add("page.html"))
+        self.assertEqual(self.request("/asset/"+page["key"]+"/linked/file.txt",isolated=True)[0],404)
+
+    def test_config_and_io(self):
+        self.home.mkdir()
+        for key, value in (("port",0),("content_port",8765),("language","fr"),("projects",[])):
+            (self.home/"config.json").write_text(json.dumps({key:value}),"utf8")
+            with self.assertRaisesRegex(ValueError,key):
+                Store(self.home)
+        self.store.log.mkdir()
+        with self.assertRaises(OSError):
+            self.store.snapshot()
+
+    def test_interrupted_line_with_newline(self):
+        self.add()
+        with self.store.log.open("ab") as out:
+            out.write(b'{"number": 2, "op": "add", "at": "20')
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(self.add(),"R-2")
+            self.assertEqual(len(self.cli("list","--all")),2)
+        good = self.store.log.read_bytes()
+        # Only the start of the next record counts as an interrupted write.
+        for tail in (b'{"junk":', b'{"number": 9, "op"', b'{"number": 3, "op": "done"}}', b'{"number": 3, "op": "do\n'):
+            self.store.log.write_bytes(good+tail)
+            with self.assertLogs(level="WARNING"), self.assertRaisesRegex(Damaged,"line 4 of"):
+                self.add()
+            self.assertEqual(self.store.log.read_bytes(),good+tail)
+
+    def test_retry_interrupted_again(self):
+        self.add()
+        base = self.store.log.read_bytes()
+        # Cut the first write, then the write that continues after it, at every possible byte.
+        for tail in (b'{', b'{"num', b'{"number": 2, ', b'{"number": 2, "op": "add", "at": "20'):
+            self.store.log.write_bytes(base+tail)
+            with self.assertLogs(level="WARNING"):
+                self.add("b.jpg")
+            full = self.store.log.read_bytes()
+            for cut in range(len(base+tail), len(full)):
+                self.store.log.write_bytes(full[:cut])
+                with self.assertLogs(level="WARNING"):
+                    logging.warning("cut %d", cut)
+                    items = self.store.read()[0]
+                    self.assertIn(len(items),(1,2))
+                    if cut < len(base+tail)+20 or cut > len(full)-4:
+                        self.add("c.jpg")
+                        self.assertEqual(len(self.store.read()[0]),len(items)+1)
+        # A complete record that was damaged still stops the desk.
+        bad = base+b'{"number": 2, "op": "done", "id": "R-1"]\n'
+        self.store.log.write_bytes(bad)
+        with self.assertLogs(level="WARNING"), self.assertRaisesRegex(Damaged,"line 2 of"):
+            self.add()
+        self.assertEqual(self.store.log.read_bytes(),bad)
+
+    def test_damaged_records_are_not_results(self):
+        self.add()
+        self.write("approve",0)
+        self.write("return",1,{"whole":{"text":"latest"}})
+        good = self.store.log.read_bytes()
+        cases = [(good.replace(b'"return"',b'"retXrn"'),3), (good.replace(b'"published"',b'"publXshed"'),2),
+                 (good.replace(b'"text": "latest"',b'"text": 12345678'),3), (good.replace(b'"title"',b'"tXtle"'),1),
+                 (good.replace(b'{"number": 2',b'!{"number": 2').replace(b'{"number": 3',b'!{"number": 3'),2),
+                 (good.replace(b'{"number": 3',b'!{"number": 3'),3)]
+        for bad, line in cases:
+            self.assertNotEqual(bad,good)
+            self.store.log.write_bytes(bad)
+            for args in (("list",),("done","R-1","--revision","2"),("add",str(self.root),"--title","x")):
+                with self.assertRaisesRegex(Damaged,f"line {line} of"):
+                    self.cli(*args)
+            self.assertEqual(self.store.log.read_bytes(),bad)
+
+    def test_other_item_with_same_id(self):
+        self.add()
+        old = self.detail()["key"]
+        self.write("draft",0,{"whole":{"text":"private"}},uid="same")
+        self.store.log.rename(self.home/"old.jsonl")
+        self.add("new.jpg")
+        for key in ({"key":old},{}):
+            error = self.api("/api/write",dict(id="R-1",op="approve",uid="same",revision=0,changes={},**key),400)
+            self.assertEqual(error["error"],"Different item")
+        self.assertEqual(len(self.cli("events","R-1")),1)
+
+    def test_no_credentials_in_warnings(self):
+        page = self.root/"page.html"
+        refs = ["gone.png?token=SECRET","gone.png#SECRET","//user:SECRET@host.invalid/a@2x.png?k=SECRET",
+                "%5C%5Cuser:SECRET@host.invalid%5Ca@2x.png","file://user:SECRET@host.invalid/a.png?SECRET",
+                "../a.png?SECRET","file://[SECRET@bad?SECRET"]
+        page.write_text("".join(f'<img src="{x}">' for x in refs)+"<style>a{background:url(b.png?SECRET)}</style>","utf8")
+        found = self.cli("add",str(page),"--title","page")["warnings"]
+        self.assertEqual(len(found),9)
+        self.assertNotIn("SECRET",str(found))
+        for kept in ("Missing: gone.png","External reference, not checked: //host.invalid/a@2x.png",
+                     "External reference, not checked: %5C%5Chost.invalid%5Ca@2x.png","Outside folder: ../a.png"):
+            self.assertIn(kept,found)
+        self.assertNotIn(b"SECRET",self.store.log.read_bytes())
+        # Records written by earlier versions hold the full reference.
+        self.store.log.write_bytes(self.store.log.read_bytes().replace(b"Missing: gone.png",b"Missing: gone.png?token=SECRET"))
+        for args in (("list","--all"),("show","R-1"),("events","R-1")):
+            self.assertIn("Missing: gone.png",str(self.cli(*args)))
+            self.assertNotIn("SECRET",str(self.cli(*args)))
+        self.assertNotIn("SECRET",str(self.detail()))
+
+    def test_credentials_in_unusual_references(self):
+        page = self.root/"page.html"
+        page.write_text('''<img src="//user:DEMO%2FSECRET@host.invalid/a"><img src="///user:SECRET@host.invalid/b">
+            <img srcset="a.png?x=first,SECRET 1x, b.png?y=SECRET,SECRET, c.png 2x,d.png 3x,
+            data:image/png;base64,SECRET 4x">''',"utf8")
+        found = self.cli("add",str(page),"--title","page")["warnings"]
+        self.assertEqual(found[1:],["External reference, not checked: //host.invalid/a",
+                                    "External reference, not checked: ///host.invalid/b",
+                                    "Missing: a.png","Missing: b.png","Missing: c.png","Missing: d.png"])
+        self.assertNotIn(b"SECRET",self.store.log.read_bytes())
+
+    def test_retracted_decision_is_listed(self):
+        rid = self.add()
+        self.write("pending",0)
+        self.assertFalse(self.cli("list"))
+        self.write("approve",1)
+        self.cli("done",rid,"--revision","2")
+        self.write("pending",2)
+        self.assertEqual([r["decision"] for r in self.cli("list")],["pending"])
+        self.cli("done",rid,"--revision","3")
+        self.assertFalse(self.cli("list"))
+
+    def test_queued_conflict(self):
+        self.add()
+        self.write("draft",0,{"whole":{"text":"first"}},uid="first")
+        self.api("/api/write",dict(id="R-1",op="save",revision=1,base="other",
+                                   uid="second",changes={},key=self.detail()["key"]),409)
+        self.assertFalse(self.detail()["notes"])
+
+    def test_missing_item_and_folders(self):
+        self.add("removed.jpg")
+        (self.root/"removed.jpg").unlink()
+        self.add("sound.wav")
+        self.assertEqual(self.detail()["status"],"missing")
+        self.assertEqual(self.detail("R-2")["status"],"ok")
+        self.assertEqual(len(self.api("/api/items")["items"]),2)
+        self.write("draft",0,{"a":{"text":"x","start":1}},400,rid="R-2")
+        folder = self.cli("add",str(self.root),"--title","folder")["id"]
+        note = {"clip":{"file":"sound.wav","text":"volume"}}
+        self.write("save",0,note,rid=folder)
+        self.assertEqual(self.detail(folder)["notes"],note)
+        self.add("new.txt")
+        self.assertEqual(self.detail(folder)["status"],"changed")
+
+    def test_ports(self):
+        active = self.start()
+        self.store.cfg["port"] = active.server_port
+        output = []
+        serve(self.store,output.append)
+        self.assertIn(str(active.server_port),output[0]["already_running"])
+        occupied = self.start(True)
+        self.store.cfg["port"] = occupied.server_port
+        with self.assertRaisesRegex(OSError,str(occupied.server_port)):
+            serve(self.store,output.append)
+
+    def test_origins(self):
+        self.add()
+        isolated = self.start(True)
+        self.write("approve",0,expect=403,Origin=f"http://127.0.0.1:{isolated.server_port}")
+        self.write("approve",0,expect=403,Host="wrong")
+        self.write("approve",0,expect=403,Origin="null")
+        self.assertEqual(self.request("/api/write",{},True)[0],403)
+        self.assertEqual(self.request("/api/session",isolated=True)[0],404)
+        self.assertEqual(self.request("/",Host="localhost")[0],403)
+        self.assertEqual(self.detail()["decision"],"pending")
+
+    def test_range_and_time(self):
+        self.add("a.mp4",b"0123456789")
+        path = "/asset/"+self.detail()["key"]+"/a.mp4"
+        code, body, headers = self.request(path,Range="bytes=2-5")
+        self.assertEqual((code,body),(206,b"2345"))
+        self.assertEqual(headers["Content-Range"],"bytes 2-5/10")
+        self.assertEqual(self.request(path,Range="bytes=-3")[1],b"789")
+        self.assertEqual(self.request(path,Range="bytes=10-")[0],416)
+        self.write("save",0,{"id1":{"text":"here","start":65.25,"end":70,
+            "mark":{"x":0.5,"y":0.3,"width":640,"height":480}}})
+        self.assertEqual(self.detail()["notes"]["id1"]["start"],65.25)
+        for args in (("list",),("show","R-1")):
+            self.assertIn("1:05.250",str(self.cli(*args)))
+
+    def test_damaged_log(self):
+        for _ in range(3):
+            self.add()
+        self.keys = {"R-1": self.detail()["key"]}
+        lines = self.store.log.read_bytes().split(b"\n")
+        bad = b"\n".join([lines[0], lines[1][:30], *lines[2:]])
+        self.store.log.write_bytes(bad)
+        with self.assertLogs(level="WARNING"):
+            for args in (("list",), ("add", str(self.root), "--title", "x")):
+                with self.assertRaisesRegex(Damaged, "line 2 of"):
+                    self.cli(*args)
+            data = self.api("/api/items", expect=503)
+            self.assertEqual((data["line"], data["log"]), (2, str(self.store.log)))
+            # Not a 4xx, so a page keeps the work and retries.
+            self.write("draft", 0, {"whole": {"text": "x"}}, 503)
+        self.assertEqual(self.store.log.read_bytes(), bad)
+
+    def test_repair_with_placeholder(self):
+        self.add()
+        self.write("draft", 0, {"whole": {"text": "one"}})
+        self.write("save", 1, {"whole": {"text": "two"}})
+        lines = self.store.log.read_bytes().split(b"\n")
+        lines[1] = b'{"number":2,"op":"lost"}'
+        self.store.log.write_bytes(b"\n".join(lines))
+        self.assertIn("two", str(self.cli("show", "R-1")))
+        self.assertEqual(len(self.cli("events", "R-1")), 2)
+        self.write("approve", self.detail()["revision"])
+        # A lost registration cannot be papered over.
+        lines[0] = b'{"number":1,"op":"lost"}'
+        self.store.log.write_bytes(b"\n".join(lines))
+        with self.assertRaisesRegex(Damaged, "line 3 of"):
+            self.cli("list")
+
+    def test_repair_invalidates_earlier_revisions(self):
+        rid = self.add()
+        self.add("other.jpg")
+        self.write("draft", 0, {"whole": {"text": "draft"}})
+        self.write("save", 1, {"whole": {"text": "read"}})
+        seen = str(self.cli("list")[0]["revision"])
+        self.write("return", 2, {"whole": {"text": "unread"}})
+        lines = self.store.log.read_bytes().split(b"\n")
+        lines[2] = b'{"number":3,"op":"lost"}'
+        self.store.log.write_bytes(b"\n".join(lines))
+        with self.assertRaisesRegex(ValueError, "after revision 2"):
+            self.cli("done", rid, "--revision", seen)
+        row, = self.cli("list")
+        self.assertIn("unread", str(row["notes"]))
+        self.cli("done", rid, "--revision", str(row["revision"]))
+        self.assertFalse(self.cli("list"))
+
+    def test_repair_that_restores_feedback(self):
+        rid = self.add()
+        self.write("return", 0, {"whole": {"text": "never read"}})
+        self.write("approve", 1, {"whole": None})
+        self.write("draft", 2, {"whole": {"text": "draft"}})
+        # What was read: approved, no comments. The repair brings the earlier return back.
+        row, = self.cli("list")
+        self.assertEqual((row["revision"], row["decision"], row["notes"]), (3, "approve", {}))
+        lines = self.store.log.read_bytes().split(b"\n")
+        lines[2] = b'{"number":3,"op":"lost"}'
+        self.store.log.write_bytes(b"\n".join(lines))
+        for seen in ("2", "3"):
+            with self.assertRaisesRegex(ValueError, "Not closed"):
+                self.cli("done", rid, "--revision", seen)
+        row, = self.cli("list")
+        self.assertIn("never read", str(row["notes"]))
+        self.write("save", row["revision"])
+        self.cli("done", rid, "--revision", str(row["revision"] + 1))
+        self.assertFalse(self.cli("list"))
+
+    def test_unreadable_log_is_not_empty(self):
+        self.home.mkdir()
+        for content in (b"\0" * 400, b"\0" * 90 + b"\n" + b"\0" * 90, b"rubbish"):
+            self.store.log.write_bytes(content)
+            with self.assertLogs(level="WARNING"), self.assertRaises(Damaged):
+                self.add()
+            self.assertEqual(self.store.log.read_bytes(), content)
+        # The very first registration cut short still recovers.
+        self.store.log.write_bytes(b'{"number": 1, "op"')
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(self.add(), "R-1")
+
+    def test_short_numbers(self):
+        self.add()
+        spot = {"text": "x", "mark": {"x": 0, "y": 0, "width": 9, "height": 9}}
+        self.write("draft", 0, {"whole": {"text": "w"}, "aa": spot})
+        self.write("draft", 1, {"bb": spot})
+        self.write("draft", 2, {"bb": None})
+        self.write("save", 3, {"cc": spot})
+        self.assertEqual(self.detail()["labels"], {"aa": 1, "bb": 2, "cc": 3})
+        for row in (self.cli("list")[0], self.cli("show", "R-1")):
+            self.assertEqual({k: n.get("no") for k, n in row["notes"].items()},
+                             {"whole": None, "aa": 1, "cc": 3})
+        self.assertEqual(self.cli("events", "R-1")[-1]["published"]["cc"]["no"], 3)
+
+    def test_html_charset(self):
+        def served(name, content):
+            obj = self.detail(self.add(name, content))
+            return self.request("/asset/"+obj["key"]+"/"+name, isolated=True)[2]["Content-Type"]
+        plain = "<h1>页 甲</h1>"
+        meta = '<meta http-equiv="Content-Type" content="text/html; charset=gbk">'
+        self.assertEqual(served("a.html", plain.encode()), "text/html; charset=utf-8")
+        self.assertEqual(served("b.html", ("<!-- <meta charset=x> -->"+plain).encode()), "text/html; charset=utf-8")
+        self.assertEqual(served("c.html", ("<META charset='utf-8'>"+plain).encode()), "text/html")
+        self.assertEqual(served("d.html", (meta+plain).encode("gbk")), "text/html")
+        self.assertEqual(served("e.html", plain.encode("gbk")), "text/html")
+
+    def test_missing_in_queue(self):
+        self.add("gone.jpg")
+        self.add("here.jpg")
+        self.cli("add", "https://example.invalid", "--title", "URL")
+        (self.root/"gone.jpg").unlink()
+        self.assertEqual({i["id"]: i["missing"] for i in self.api("/api/items")["items"]},
+                         {"R-1": True, "R-2": False, "R-3": False})
+        self.assertIn("R-9", self.api("/api/item/R-9", expect=404)["error"])
+
+    def test_title_bom_language(self):
+        with self.assertRaisesRegex(ValueError, "Title"):
+            self.cli("add", str(self.root), "--title", "  ")
+        self.assertFalse(self.store.log.exists())
+        (self.home/"config.json").write_text('{"language":"en"}', "utf-8-sig")
+        self.store = Store(self.home)
+        rid = self.add()
+        self.write("draft", 0, {"whole": {"text": "x"}})
+        (self.root/"图 片.jpg").write_bytes(b"new")
+        self.assertEqual(self.cli("list")[0]["draft_status"], "Draft in progress")
+        self.assertIn("File changed", self.cli("show", rid)["warning"])
+
+    def test_demo_and_other_desk(self):
+        active = self.start()
+        other = Store(self.dir/"other data")
+        other.cfg["port"] = active.server_port
+        with self.assertRaisesRegex(OSError, "another review-desk"):
+            serve(other, print)
+        output = []
+
+        def stop(row):
+            output.append(row["address"])
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            serve(other, stop, free=True)
+        self.assertNotIn(str(active.server_port), output[0])
+        self.assertIn(str(other.cfg["port"]), output[0])
+        self.assertNotEqual(other.cfg["port"], other.cfg["content_port"])
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js is only used here, to exercise web/app.js")
+class PageTest(Fixture):
+    """Queue and conflict logic of the page itself, driven without a browser."""
+
+    def page(self, name):
+        run = subprocess.run(["node", str(BASE/"tests"/"page_checks.js"), name, str(self.start().server_port)],
+                             capture_output=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr.decode("utf8", "replace"))
+
+    def test_conflict(self):
+        self.add()
+        self.page("conflict")
+
+    def test_untouched(self):
+        self.add()
+        self.page("untouched")
+
+    def test_long(self):
+        self.add()
+        self.page("long")
+
+    def test_offline(self):
+        self.add()
+        self.page("offline")
+        self.assertEqual([e["op"] for e in self.cli("events", "R-1")], ["add", "draft", "return", "draft"])
+
+    def test_replaced_log(self):
+        self.add()
+        page = self.root/"new.jpg"
+        page.write_bytes(b"2")
+        with mock.patch.dict(os.environ,REVIEW_DESK_HOME=str(self.home),TEST_PYTHON=sys.executable,TEST_ASSET=str(page)):
+            self.page("replaced_log")
+        self.assertEqual([e["op"] for e in self.cli("events","R-1")],["add","draft","approve"])
+        self.assertNotIn("private",self.store.log.read_text("utf8"))
+
+    def test_reopen_quickly(self):
+        self.add()
+        self.page("reopen_quickly")
+
+    def test_reopen(self):
+        self.add()
+        self.page("reopen")
+
+    def test_insecure(self):
+        self.add()
+        self.page("insecure")
+
+    def test_navigation(self):
+        self.add("old.jpg")
+        self.add("new.jpg", b"2", "--prev", "R-1")
+        (self.root/"old.jpg").unlink()
+        self.page("navigation")
+
+    def test_language(self):
+        self.add()
+        self.page("language")
+
+    def test_language_fixed(self):
+        self.add()
+        for chosen in ("en","zh"):
+            self.store.cfg["language"] = chosen
+            self.page("language_"+chosen)
+
+    def test_blank_mark(self):
+        self.add()
+        self.page("blank_mark")
+
+    def test_blank_mark_conflict(self):
+        self.add()
+        self.page("blank_mark_conflict")
+
+    def test_subfolders(self):
+        (self.root/"inner").mkdir()
+        self.cli("add",str(self.root),"--title","folder")
+        self.page("subfolders")
+
+    def test_damaged(self):
+        for _ in range(3):
+            self.add()
+        lines = self.store.log.read_bytes().split(b"\n")
+        self.store.log.write_bytes(b"\n".join([lines[0], lines[1][:20], *lines[2:]]))
+        with self.assertLogs(level="WARNING"):
+            self.page("damaged")
