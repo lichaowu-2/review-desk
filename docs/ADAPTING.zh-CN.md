@@ -1,4 +1,4 @@
-# 改造 review-desk 1.1.0
+# 改造 review-desk 1.2.0
 
 [English](ADAPTING.md)
 
@@ -7,6 +7,7 @@
 - review_desk.py 解析命令，整理给 AI 看的定稿。server.py 管本机 HTTP、来源校验、文件分块和 Range。
 - storage.py 集中管配置、路径、指纹、锁、校验和事件回放。Store.write 在锁内核对当前状态，追加并刷盘后返回。apply_event 重建每件的状态。done 要带读到的 revision，之后又有定稿（`settled`）就拒绝，草稿不算。草稿里值为 null 的条目会在定稿时移除。每次定稿的快照都在事件日志里。op 为 `lost` 的是手工写的占位行，只把已登记的每一件的 revision 加一个大数（`REPAIRED`），让之前的号失效。check_event 拒绝不是这个程序写出来的记录，torn 认出没写完的一行，下一次写入会用制表符加换行给它收尾（`ABANDONED`），和写完整的记录区分开。页面提交时带着这一件的 `key`，因为换了记录文件后编号会从头来。
 - survey.py 管问卷格式：check 拒绝写错的问卷，validate 核对一条答案，export 写出两个答案文件。题目会抄进登记那条记录。答案就是一条普通批注，键是 `q-` 加题目 id，多一个可选的 `choice` 列表，所以草稿、冲突、断线补发都和批注一样。动作 `answer` 让问卷定稿，问卷不接受其他结论。web/app.js 里画题目的是 cards。
+- last_words.py 抄 Claude Code 会话的最后几条：transcript 找到文件，backwards 从末尾往前读，collect 挑出消息，register 写好抄件并登记。登记的就是一个普通文本文件，多一个可选字段 `origin`，web/app.js 靠它画标签。
 - web/index.html 是页面骨架。web/app.js 管列表、预览、编辑、浏览器暂存和补发。enqueue、reject、resolve 保证每个窗口每件最多一条被拒的提交，后写的字并进去。web/strings.js 集中放页面的中英文，命令行里有中英文的提示在 review_desk.py 的 MESSAGES。web/style.css 管布局。
 - tests/test_desk.py 用临时数据、子进程和本机回环端口。tests/page_checks.js 用 Node.js 和一个很小的假浏览器环境跑 web/app.js。MANUAL.md 是浏览器手工验收单。
 
@@ -29,6 +30,15 @@
 6. 在 SurveyTest 里补测试，在 tests/page_checks.js 里补一个场景，中英 README 都写上这种题型。
 
 已有字段的意思不要变。格式不兼容时，在 FORMAT 里换个新名字，并保留读旧格式的能力，因为旧记录里有。
+
+## 改最后的话
+
+- 换条数：在 config.json 里设 `last_words`，或者带 `--count`。
+- 换成别的 AI 程序：换掉 last_words.py 里的 transcript 和 collect。collect 按从旧到新返回消息，每条有 `time`（带偏移的 ISO 8601，或 None）和 `texts`，另外返回 `partial`、`skipped`、`folder`。其余不用动。
+- Claude Code 新版改了记录格式：现在读的字段是 `type`、`message.id`、`message.content`、`message.model`、`timestamp`、`uuid`、`cwd`、`origin.kind`、`isSidechain`、`isMeta`、`isApiErrorMessage`。先把新格式删短的样例放进 LastWordsTest，再改。
+- 换个时机：凡是给出 `transcript_path` 的 Claude Code 钩子都能配 `--hook`。Stop 钩子每答完一次就跑，每次都会登记一件。
+- 你自己做的自动清空：先跑 last-words，确认退出码是 0、打印出了 `id`，再清空。`id` 是 null 表示没有可抄的。
+- 有三点要保住：不猜是哪个会话；少了内容要说出来；先写好抄件再登记，记录文件坏了话也还在。
 
 ## 不能动的几条
 

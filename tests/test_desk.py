@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
 
+import last_words
 from review_desk import execute, main, parser
 from server import Server, serve
 from storage import BASE, Damaged, Store, listing, warnings
@@ -820,6 +821,201 @@ class SurveyTest(SurveyFixture):
 
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is only used here, to exercise web/app.js")
+class LastWordsTest(Fixture):
+    SESSION = "0a1b2c3d-test"
+
+    def setUp(self):
+        super().setUp()
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR")}
+        env["CLAUDE_CONFIG_DIR"] = str(self.dir/"claude")
+        patch = mock.patch.dict(os.environ, env, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.file = self.dir/"claude"/"projects"/"some-project"/(self.SESSION+".jsonl")
+        self.file.parent.mkdir(parents=True)
+        self.rows = []
+
+    def said(self, text, mid=None, **extra):
+        n = len(self.rows)
+        self.rows.append(dict({"type":"assistant","uuid":f"u{n}","timestamp":f"2026-01-02T03:{n:02d}:00.000Z",
+                               "cwd":"D:\\work\\项目 A","message":{"id":mid or f"m{n}","content":[{"type":"text","text":text}]}},**extra))
+
+    def tool(self, mid):
+        self.said("", mid)
+        self.rows[-1]["message"]["content"] = [{"type":"tool_use","name":"Bash","input":{"command":"secret command"}},
+                                               {"type":"thinking","thinking":"hidden thought"}]
+        self.rows.append({"type":"user","message":{"content":[{"type":"tool_result","content":"tool output"}]}})
+
+    def prompt(self, text, **extra):
+        self.rows.append(dict({"type":"user","message":{"content":text}},**extra))
+
+    def save(self, tail=b""):
+        self.file.write_bytes(b"".join(json.dumps(r,ensure_ascii=False).encode()+b"\n" for r in self.rows)+tail)
+
+    def run_it(self, *args):
+        self.save()
+        return self.cli("last-words",*args)
+
+    def copied(self, result):
+        return Path(result["file"]).read_bytes().decode("utf8")
+
+    def test_round(self):
+        self.prompt("question")
+        self.said("第一条")
+        self.said("第二条，前半","same")
+        self.tool("same")
+        self.said("第二条，后半\n\n```\ncode\n```","same")
+        self.said("第三条")
+        result = self.run_it("--session",self.SESSION,"--count","2","--project","项目 A","--by","成员 1")
+        self.assertEqual((result["id"],result["messages"]),("R-1",2))
+        text = self.copied(result)
+        order = [text.index(x) for x in ("第二条，前半","第二条，后半\n\n```\ncode\n```","第三条")]
+        self.assertEqual(order,sorted(order))
+        for absent in ("第一条","question","secret command","hidden thought","tool output"):
+            self.assertNotIn(absent,text)
+        # One message too few, and the copy says so itself.
+        self.assertIn(result["warnings"][0],text)
+        row = self.cli("list","--pending")[0]
+        self.assertEqual((row["origin"],row["kind"],row["project"],row["by"]),("last-words","text","项目 A","成员 1"))
+        self.assertTrue(row["title"].startswith("Last words · 项目 A · 01-0"))
+        item = self.detail()
+        self.assertEqual(item["status"],"ok")
+        path = "/asset/"+item["key"]+"/"+quote(item["name"])
+        self.assertEqual(self.request(path)[1].decode("utf8"),text)
+        self.write("approve",0)
+        self.assertEqual(self.cli("list")[0]["decision"],"approve")
+
+    def test_whole_turn_has_no_warning(self):
+        self.said("old")
+        self.prompt("question")
+        self.said("one")
+        self.said("two")
+        self.assertNotIn("warnings",self.run_it("--session",self.SESSION,"--count","2"))
+        # Fewer messages than asked for is no problem either.
+        self.assertEqual(self.run_it("--session",self.SESSION,"--count","50")["messages"],3)
+
+    def test_notices_are_not_prompts(self):
+        for extra in (dict(isMeta=True),dict(origin={"kind":"task"}),dict(isSidechain=True),{}):
+            self.rows = []
+            self.said("before")
+            self.prompt("<task>done</task>" if not extra else "notice",**extra)
+            self.said("after "+str(extra))
+            self.assertIn("warnings",self.run_it("--session",self.SESSION,"--count","1"))
+
+    def test_only_words_for_the_person(self):
+        self.prompt("question")
+        self.said("kept")
+        self.said("from a subagent",isSidechain=True)
+        self.said("API error",isApiErrorMessage=True)
+        self.said("made up")
+        self.rows[-1]["message"]["model"] = "<synthetic>"
+        self.said("  \n")
+        self.rows.append(self.rows[1])
+        result = self.run_it("--session",self.SESSION)
+        self.assertEqual(result["messages"],1)
+        self.assertEqual(self.copied(result).count("kept"),1)
+
+    def test_twice(self):
+        self.said("one")
+        first = self.run_it("--session",self.SESSION)
+        again = self.run_it("--session",self.SESSION)
+        self.assertEqual((again["id"],again["existing"],len(self.cli("list","--all"))),(first["id"],True,1))
+        self.said("two")
+        self.assertEqual(self.run_it("--session",self.SESSION)["id"],"R-2")
+        self.cli("withdraw","R-2","--reason","test")
+        self.assertEqual(self.run_it("--session",self.SESSION)["id"],"R-3")
+        self.assertEqual(len(list((self.home/"last-words").iterdir())),2)
+
+    def test_which_session(self):
+        self.said("one")
+        self.save()
+        with self.assertRaisesRegex(ValueError,"Which session"):
+            self.cli("last-words")
+        with mock.patch.dict(os.environ,CLAUDE_CODE_SESSION_ID=self.SESSION):
+            self.assertEqual(self.cli("last-words")["id"],"R-1")
+        self.assertTrue(self.cli("last-words","--transcript",str(self.file))["existing"])
+        with self.assertRaisesRegex(ValueError,"Invalid session"):
+            self.cli("last-words","--session","../x")
+        with self.assertRaises(FileNotFoundError):
+            self.cli("last-words","--session","other")
+
+    def test_nothing_and_unknown_format(self):
+        self.prompt("question")
+        self.tool("m")
+        result = self.run_it("--session",self.SESSION)
+        self.assertEqual((result["id"],len(result["warnings"])),(None,1))
+        for content in (b"",b'{"kind":"new format"}\n',b"not json\n"):
+            self.file.write_bytes(content)
+            with self.assertRaisesRegex(ValueError,"recognized"):
+                self.cli("last-words","--session",self.SESSION)
+        self.assertFalse(self.cli("list","--all"))
+
+    def test_unreadable_lines_are_named(self):
+        self.said("one")
+        for tail in (b'{"type":"assistant","mess',b'["list"]\n',b"\xff\n",b'{"type":"assistant","message":"text"}\n'):
+            self.save(tail)
+            result = self.cli("last-words","--session",self.SESSION)
+            self.assertEqual((result["messages"],len(result["warnings"])),(1,1),tail)
+
+    def test_odd_times(self):
+        for stamp in (None,"soon",5):
+            self.rows = []
+            self.said("at "+str(stamp),timestamp=stamp)
+            self.assertIn("time unknown",self.copied(self.run_it("--session",self.SESSION)))
+
+    def test_long_lines_across_blocks(self):
+        self.said("first 界")
+        self.said("界"*3000)
+        self.said("last 界")
+        self.save()
+        whole = self.file.read_bytes().split(b"\n")[::-1]
+        for size in (1,7,4096,1<<20):
+            with mock.patch.object(last_words,"BLOCK",size):
+                self.assertEqual(list(last_words.backwards(self.file)),whole)
+
+    def test_count(self):
+        for n in range(5):
+            self.said(f"m{n}")
+        self.assertEqual(self.run_it("--session",self.SESSION)["messages"],3)
+        for bad in ("0","-1","101"):
+            with self.assertRaises(ValueError):
+                self.cli("last-words","--session",self.SESSION,"--count",bad)
+        (self.home/"config.json").write_text('{"last_words":2,"language":"zh"}',encoding="utf8")
+        self.store = Store(self.home)
+        self.assertEqual(self.run_it("--session",self.SESSION)["messages"],2)
+        self.assertTrue(self.cli("list","--all")[0]["title"].startswith("最后的话 · 项目 A"))
+        for bad in ("0","true",'"3"'):
+            (self.home/"config.json").write_text('{"last_words":%s}'%bad,encoding="utf8")
+            with self.assertRaises(ValueError):
+                Store(self.home)
+
+    def test_words_survive_a_damaged_log(self):
+        self.said("precious")
+        self.home.mkdir()
+        self.store.log.write_bytes(b"broken\nbroken\n")
+        with self.assertLogs(level="WARNING"), self.assertRaisesRegex(RuntimeError,"saved in"):
+            self.run_it("--session",self.SESSION)
+        file, = (self.home/"last-words").iterdir()
+        self.assertIn("precious",file.read_text("utf8"))
+
+    def hook(self, payload):
+        env = dict(os.environ,REVIEW_DESK_HOME=str(self.home))
+        return subprocess.run([sys.executable,"-B",str(BASE/"review_desk.py"),"last-words","--hook"],
+                              input=payload,capture_output=True,env=env,timeout=60)
+
+    def test_hook(self):
+        self.said("说完了")
+        self.save()
+        payload = dict(hook_event_name="SessionEnd",reason="clear",session_id=self.SESSION,transcript_path=str(self.file))
+        run = self.hook(json.dumps(payload,ensure_ascii=False).encode())
+        self.assertEqual(run.returncode,0,run.stderr)
+        self.assertIn("说完了",self.copied(json.loads(run.stdout)))
+        for bad in (b"",b"[]",b"{}",json.dumps(dict(payload,transcript_path=str(self.dir/"absent"))).encode()):
+            run = self.hook(bad)
+            self.assertEqual(run.returncode,1)
+            self.assertIn(b"review-desk last-words:",run.stderr)
+
+
 class PageTest(SurveyFixture):
     """Queue and conflict logic of the page itself, driven without a browser."""
 
@@ -911,6 +1107,12 @@ class PageTest(SurveyFixture):
         self.page("survey")
         answers = json.loads(self.files()[0].read_text("utf8"))["answers"]
         self.assertEqual([(a["choice"],a["text"]) for a in answers],[(["B"],""),(["A","C"],"and tea"),([],"")])
+
+    def test_last_words(self):
+        file = self.root/"words.md"
+        file.write_text("words",encoding="utf8")
+        self.store.write("add",source=str(file),title="x",origin="last-words")
+        self.page("last_words")
 
     def test_survey_conflict(self):
         self.survey()

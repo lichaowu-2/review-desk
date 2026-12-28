@@ -463,6 +463,12 @@ const scenarios = {
     const item = await server();
     assert.deepEqual([item.decision,item.notes.whole.text,item.notes["q-place"].choice],["answer","mine",["A"]]);
   },
+  async last_words() {
+    for (const [language,label] of [["zh-CN","最后的话"],["en-US","Last words"]]) {
+      const page = open("",true,language);
+      await until(() => page.get("rows").textContent.includes(label),"tag in the queue");
+    }
+  },
   async subfolders() {
     const page = open("R-1");
     await ready(page);

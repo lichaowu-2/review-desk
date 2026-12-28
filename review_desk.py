@@ -1,4 +1,4 @@
-"""review-desk 1.1.0 — command line entry point."""
+"""review-desk 1.2.0 — command line entry point."""
 import argparse
 import json
 import os
@@ -6,11 +6,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+import last_words
 import survey
 from server import public, serve
 from storage import BASE, Store, children, config, kind, lookup, subfolders
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 MESSAGES = {
     "zh": {"writing": "还在写", "changed": "登记以后文件变过，批注可能对不上",
            "left": "已收掉。还有没定稿的草稿，定稿后这一件会重新出现在 list 里",
@@ -83,6 +84,8 @@ def execute(store, args):
         if cmd == "done" and store.snapshot()[0][e["id"]]["drafts"]:
             result["draft_status"] = text["left"]
         return result
+    if cmd == "last-words":
+        return last_words.register(store, args)
     if cmd == "answers":
         return store.export(args.id)
     items, events = store.snapshot()
@@ -127,7 +130,8 @@ def parser():
     p.add_argument("--version", action="version", version=VERSION)
     p.add_argument("--json", action="store_true")
     commands = p.add_subparsers(dest="command", required=True)
-    for name in ("serve", "demo", "list", "add", "show", "events", "answers", "withdraw", "done"):
+    for name in ("serve", "demo", "list", "add", "show", "events", "answers", "withdraw", "done",
+                 "last-words"):
         sub = commands.add_parser(name)
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         if name == "add":
@@ -145,6 +149,14 @@ def parser():
             sub.add_argument("--reason", required=True)
         if name == "done":
             sub.add_argument("--revision", type=int, help="the revision printed by list or show when you read it")
+        if name == "last-words":
+            group = sub.add_mutually_exclusive_group()
+            group.add_argument("--session", help="default: CLAUDE_CODE_SESSION_ID, which Claude Code sets for its commands")
+            group.add_argument("--transcript", help="path of the session's .jsonl file")
+            group.add_argument("--hook", action="store_true", help="read the JSON of a Claude Code hook from standard input")
+            sub.add_argument("--count", type=int, help="how many messages, default: last_words in config.json")
+            for option in ("title", "by", "project"):
+                sub.add_argument("--" + option)
         if name == "events":
             sub.add_argument("--after", type=int, default=0)
     return p
@@ -188,6 +200,8 @@ def main():
         pass
     except (OSError, ValueError, RuntimeError) as exc:
         report(dict(error=str(exc)))
+        if getattr(args, "hook", False):
+            print(f"review-desk last-words: {exc}", file=sys.stderr)  # Claude Code shows only this stream.
         return 1
 
 

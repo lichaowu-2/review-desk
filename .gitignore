@@ -5,4 +5,5 @@ __pycache__/
 events.jsonl*
 write.lock
 config.json
+last-words/
 .review-desk/

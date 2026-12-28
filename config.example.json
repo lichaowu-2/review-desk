@@ -2,6 +2,7 @@
   "port": 8765,
   "content_port": 8766,
   "language": "auto",
+  "last_words": 3,
   "projects": {
     "项目 A": {"color": "#346692"},
     "项目 B": {"color": "#936224"}

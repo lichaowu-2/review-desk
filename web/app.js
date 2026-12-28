@@ -308,6 +308,7 @@ function metadata(item) {
   }
   if (item.kind === "survey") bar.append(el("span",t.survey,"tag"));
   else if (item.commented) bar.append(el("small",t.commented));
+  if (item.origin === "last-words") bar.append(el("span",t.lastWords,"tag"));
   if (item.writing) bar.append(el("small",t.writing));
   if (item.next) bar.append(el("strong",t.newer));
   if (item.missing) bar.append(el("strong",t.gone,"warning"));

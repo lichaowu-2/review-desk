@@ -12,6 +12,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import last_words
 import survey
 
 BASE = Path(__file__).resolve().parent
@@ -50,6 +51,8 @@ def config(home):
         raise ValueError("content_port must differ from port")
     if cfg["language"] not in ("auto", "en", "zh"):
         raise ValueError("Invalid language")
+    if not last_words.valid_count(cfg["last_words"]):
+        raise ValueError("Invalid last_words")
     for key in ("projects", "members"):
         if not isinstance(cfg[key], dict):
             raise ValueError(f"Invalid {key}")
@@ -254,6 +257,7 @@ def check_event(items, e):
         if obj["kind"] != "url" and (type(obj["relative"]) is not bool or "fingerprint" not in obj):
             raise ValueError("Invalid registration")
         texts.extend(obj.get("warnings", []))
+        texts.append(obj.get("origin", ""))
         if obj["kind"] == "survey":
             survey.check(obj["survey"])
     elif op == "withdraw":
@@ -389,6 +393,8 @@ class Store:
                 obj = dict(title=args["title"], prev=prev, key=secrets.token_hex(24))
                 for k in ("project", "by", "ask"):
                     obj[k] = args.get(k) if args.get(k) is not None else old.get(k, "")
+                if args.get("origin"):
+                    obj["origin"] = args["origin"]
                 src = args["source"]
                 if re.match(r"^https?://", src, re.I):
                     url = urlsplit(src)

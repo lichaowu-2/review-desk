@@ -1,4 +1,4 @@
-# review-desk 1.1.0
+# review-desk 1.2.0
 
 We use this review workflow ourselves and have put it on GitHub for anyone who finds it useful. Maintenance is occasional. We do not accept pull requests. This implementation is new and has not seen long-term use by us.
 
@@ -98,15 +98,63 @@ python -B review_desk.py answers R-1
 
 The questions are stored in the log at registration, so answers always belong to the wording that was shown. After changing the file, register it again with `--prev`. Both registrations write to the same answer files, and the last one handed in wins. Use a new file name to keep both. Sound files are not copied. Leave them where they are until the survey is answered.
 
+## Last words
+
+When a Claude Code session is cleared, above all by an automatic routine, its last message can disappear before you have read it. `last-words` copies the last messages from the session transcript word for word and puts them on the desk as one item with the tag "Last words". Read it whenever you like and click Approve.
+
+```sh
+python -B review_desk.py last-words
+python -B review_desk.py last-words --count 5 --project "Project A" --by "Claude"
+python -B review_desk.py last-words --session SESSION_ID
+python -B review_desk.py last-words --transcript "/path/to/session.jsonl"
+```
+
+- Run it once before the clear. Inside Claude Code the first form finds the current session by itself, through the variable `CLAUDE_CODE_SESSION_ID` that Claude Code sets for its commands. Without it, name the session or the file. The command never picks the newest transcript, because that may belong to another session.
+- `--count` is the number of messages, 1 to 100. The default is `last_words` in config.json, or 3. If the assistant wrote more than that after your last prompt, a warning says so, also in the copy itself.
+- Only text written for you is copied, without your own words, tool calls, tool results, thinking and subagents.
+- Running it twice registers the same words only once.
+- The assistant should run it after it has written everything it wants to tell you. Words written later are not in the copy.
+
+To have it run on every clear, add this hook to `~/.claude/settings.json`. Replace <FOLDER> with the full path of this directory, with forward slashes, and `python` with your interpreter if needed.
+
+```json
+{
+  "hooks": {
+    "SessionEnd": [
+      {
+        "matcher": "clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": ["-B", "<FOLDER>/review_desk.py", "last-words", "--hook"],
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Keep the `timeout`. Without it Claude Code stops SessionEnd hooks after 1.5 seconds. The hook cannot stop a clear. If it fails, Claude Code shows the reason, and the transcript normally still exists, so you can run the command with `--session` afterwards.
+
+Limits:
+
+- The hook was tested with the input that the Claude Code documentation describes, not with a real clear. Try it once in a session that does not matter before you rely on it. The command itself was run on one real transcript of Claude Code 2.1.355.
+- It copies what the transcript file contains. Claude Code writes that file with a delay, so a clear that follows immediately may miss the very last message. In our one try, a short interim message between two tool calls was not in the file at all.
+- The format of transcripts is private to Claude Code and may change. If no messages are recognized, the command stops with an error instead of registering an empty item.
+- The copies are plaintext files in `last-words` in the data directory. They are not removed automatically.
+
 ## Prompt for an assistant
 
 Replace <FOLDER> with the full path of this directory.
 
-> The program is at <FOLDER>/review_desk.py. Run it from any directory with python -B "<FOLDER>/review_desk.py" followed by a command. Register completed work with add and a title. Read finalized feedback with list --json and remember the revision of each item you read. Refer to comments by item ID and no. After revising, register a new file with add --prev and the previous ID, then use done with the handled ID and --revision followed by the revision you read. If done refuses, new feedback has arrived: read the item again with show, handle it, then use done with the revision shown there. Leave comments and decisions to the reviewer. If you need several decisions at once, register a survey as described under Surveys in the README and read `answers` with list --json after it was handed in. Never answer it yourself.
+> The program is at <FOLDER>/review_desk.py. Run it from any directory with python -B "<FOLDER>/review_desk.py" followed by a command. Register completed work with add and a title. Read finalized feedback with list --json and remember the revision of each item you read. Refer to comments by item ID and no. After revising, register a new file with add --prev and the previous ID, then use done with the handled ID and --revision followed by the revision you read. If done refuses, new feedback has arrived: read the item again with show, handle it, then use done with the revision shown there. Leave comments and decisions to the reviewer. If you need several decisions at once, register a survey as described under Surveys in the README and read `answers` with list --json after it was handed in. Never answer it yourself. Before a session is cleared, write everything the reviewer should know, then run last-words once.
 
 ## Storage and limits
 
-Data lives in ~/.review-desk unless REVIEW_DESK_HOME points elsewhere. Copy config.example.json to config.json there to customize ports, language, colors and names. Set language to `en` or `zh` to fix it for the page and for the command notices about drafts, changed files and file types. Errors and warnings about references in a web page are always in English. With `auto`, or without the setting, the page follows the browser (Chinese for Chinese browsers, otherwise English) and all command output is in English. The demo uses your language setting too. Restart after editing. An optional absolute root on a project makes new paths within it relative. Update that root after moving the project. The default configuration is used when the file is absent. The append-only events.jsonl contains **plaintext user comments, drafts, surveys with their answers and file locations**. Answer files are plaintext too. For a folder or a web page it holds one checksum of all files, not their names; records made before 1.0.3 may still contain the names of files next to a page. Warnings about references in a page leave out login data and everything after `?` or `#`. Secrets in the path itself are not recognized. Records made by earlier builds may still contain login data and queries in the file. The commands leave them out where they can recognize them, but a piece of a `srcset` address that was split at a comma may still be printed. A link you register yourself is kept in full. Back it up privately. The lock file coordinates writers. Pending browser data is also plaintext.
+Data lives in ~/.review-desk unless REVIEW_DESK_HOME points elsewhere. Copy config.example.json to config.json there to customize ports, language, colors and names. `last_words` is the number of messages that last-words copies. Set language to `en` or `zh` to fix it for the page and for the command notices about drafts, changed files and file types. Errors and warnings about references in a web page are always in English. With `auto`, or without the setting, the page follows the browser (Chinese for Chinese browsers, otherwise English) and all command output is in English. The demo uses your language setting too. Restart after editing. An optional absolute root on a project makes new paths within it relative. Update that root after moving the project. The default configuration is used when the file is absent. The append-only events.jsonl contains **plaintext user comments, drafts, surveys with their answers and file locations**. Answer files and copied last words are plaintext too. For a folder or a web page it holds one checksum of all files, not their names; records made before 1.0.3 may still contain the names of files next to a page. Warnings about references in a page leave out login data and everything after `?` or `#`. Secrets in the path itself are not recognized. Records made by earlier builds may still contain login data and queries in the file. The commands leave them out where they can recognize them, but a piece of a `srcset` address that was split at a comma may still be printed. A link you register yourself is kept in full. Back it up privately. The lock file coordinates writers. Pending browser data is also plaintext.
 
 Only loopback is supported. Ports default to 8765 and 8766. **A reviewed web page can access the network and read its whole served folder**, including sibling files. Use a dedicated folder and never register untrusted pages. The same caution applies to SVG and folders. Isolation prevents a reviewed page from approving work through the desk. It cannot stop local programs. An assistant with filesystem access can edit the log directly. There are no accounts, multi-user permissions or automatic verdicts.
 
@@ -129,9 +177,14 @@ If the whole file is unreadable, restore a backup. Forget the revisions noted be
 
 ## Verification
 
-Run `python -B -m unittest discover -s tests -v`. If Node.js is installed, the suite also exercises the logic of web/app.js; otherwise those tests are skipped. Version 1.1.0 was tested on Windows with Python 3.11, 3.13 and 3.14, its page logic with 3.14 only. One survey was also answered by hand in one Chromium-based browser, at desktop size and at an emulated phone size. Version 1.0.3 was tested on Windows with Python 3.11, 3.13 and 3.14, and its page changes only with the Node.js tests, not in a real browser. Earlier versions were tested on Windows with Python 3.11 to 3.14. Their browser interaction was tested on Windows in one Chromium-based browser only, not in Chrome, Edge, Firefox or Safari themselves, and not on a phone. macOS, Linux, Python 3.9 and 3.10 are untested. See the manual checklist above.
+Run `python -B -m unittest discover -s tests -v`. If Node.js is installed, the suite also exercises the logic of web/app.js; otherwise those tests are skipped. Version 1.2.0 was tested on Windows with Python 3.11, 3.13 and 3.14. Its new tag was only checked with the Node.js tests, not in a real browser. Version 1.1.0 was tested on Windows with Python 3.11, 3.13 and 3.14, its page logic with 3.14 only. One survey was also answered by hand in one Chromium-based browser, at desktop size and at an emulated phone size. Version 1.0.3 was tested on Windows with Python 3.11, 3.13 and 3.14, and its page changes only with the Node.js tests, not in a real browser. Earlier versions were tested on Windows with Python 3.11 to 3.14. Their browser interaction was tested on Windows in one Chromium-based browser only, not in Chrome, Edge, Firefox or Safari themselves, and not on a phone. macOS, Linux, Python 3.9 and 3.10 are untested. See the manual checklist above.
 
 ## Changes
+
+**1.2.0**
+
+- Last words: the new command `last-words` puts the last messages of a Claude Code session on the desk before it is cleared. New optional setting `last_words`.
+- Existing logs work as before. Version 1.1.0 can still read a log with such items and shows them without the tag. If you add `last_words` to config.json, remove it before going back.
 
 **1.1.0**
 
