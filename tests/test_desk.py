@@ -15,6 +15,7 @@ from urllib.parse import quote
 from review_desk import execute, main, parser
 from server import Server, serve
 from storage import BASE, Damaged, Store, listing, warnings
+from survey import MARK, check
 
 
 class Fixture(unittest.TestCase):
@@ -671,8 +672,155 @@ class DeskTest(Fixture):
         self.assertNotEqual(other.cfg["port"], other.cfg["content_port"])
 
 
+def sample():
+    return json.loads((BASE/"examples"/"survey.json").read_text("utf8"))
+
+
+class SurveyFixture(Fixture):
+    def survey(self, data=None, name="问卷 1.json", *args):
+        content = json.dumps(sample() if data is None else data, ensure_ascii=False).encode()
+        return self.add(name, content, *args)
+
+    def files(self, stem="问卷 1"):
+        return [self.root/(stem+"_answers"+ext) for ext in (".json", ".md")]
+
+
+class SurveyTest(SurveyFixture):
+    def test_round(self):
+        rid = self.survey()
+        item = self.detail(rid)
+        self.assertEqual((item["kind"],item["status"],len(item["survey"]["questions"])),("survey","ok",3))
+        self.assertNotIn("survey",self.api("/api/items")["items"][0])
+        half = {"q-place":{"text":"","choice":["A"]}}
+        self.write("draft",0,half)
+        # Half a survey survives a restart and is not given away.
+        self.store = Store(self.home)
+        self.assertEqual(self.detail(rid)["drafts"],half)
+        row = self.cli("show",rid)
+        self.assertTrue(row["writing"])
+        self.assertNotIn("answers",row)
+        self.assertFalse(any(f.exists() for f in self.files()))
+        with self.assertRaisesRegex(ValueError,"handed in"):
+            self.cli("answers",rid)
+        reply = self.write("answer",1,{"q-food":{"text":"no nuts\n# please","choice":["C","A"]},"whole":{"text":"谢谢"}})
+        self.assertEqual(reply["files"],[str(f) for f in self.files()])
+        data = json.loads(self.files()[0].read_text("utf8"))
+        self.assertEqual((data["format"],data["review"],data["revision"],data["comment"]),
+                         ("review-desk-answers-v1",rid,2,"谢谢"))
+        self.assertEqual([(a["id"],a["answered"],a["choice"],a["text"]) for a in data["answers"]],
+                         [("place",True,["A"],""),("food",True,["A","C"],"no nuts\n# please"),("else",False,[],"")])
+        self.assertEqual(data["answers"][0]["chosen"],["The park"])
+        text = self.files()[1].read_text("utf8")
+        self.assertTrue(text.startswith(MARK))
+        for part in ("- [x] A. The park (recommended)","- [ ] B. The lake","> no nuts\n> # please","_Not answered_","> 谢谢"):
+            self.assertIn(part,text)
+        self.assertEqual(self.cli("list")[0]["answers"],data["answers"])
+        self.assertFalse(self.cli("list","--pending"))
+        self.assertFalse(list(self.root.glob(".*")))
+        # Changed answers replace the files, and done notices them.
+        self.write("answer",2,{"q-place":{"text":"","choice":["B"]},"whole":None})
+        self.assertEqual(json.loads(self.files()[0].read_text("utf8"))["answers"][0]["choice"],["B"])
+        with self.assertRaisesRegex(ValueError,"Not closed"):
+            self.cli("done",rid,"--revision","2")
+        self.cli("done",rid,"--revision","3")
+        self.assertFalse(self.cli("list"))
+
+    def test_refused_answers(self):
+        self.survey()
+        for changes in ({"q-place":{"text":"","choice":["A","B"]}},{"q-place":{"text":"","choice":["Z"]}},
+                        {"q-place":{"text":"","choice":"A"}},{"q-food":{"text":"","choice":["A","A"]}},
+                        {"q-else":{"text":"","choice":["A"]}},{"q-absent":{"text":"x"}},{"whole":{"text":"x","choice":["A"]}},
+                        {"q-place":{"text":"x","mark":{}}}):
+            self.write("draft",0,changes,400)
+        for op in ("save","approve","return","pending","answer"):
+            self.write(op,0,{},400)
+        self.add()
+        self.write("answer",0,{"whole":{"text":"x"}},400,"R-2")
+        self.assertEqual(self.detail()["revision"],0)
+
+    def test_file_in_the_way(self):
+        rid = self.survey()
+        for file, words in zip(self.files(),('{"mine":1}',"my notes")):
+            file.write_text(words,"utf8")
+            reply = self.write("answer",self.detail()["revision"],{"q-else":{"text":"rope"}})
+            self.assertIn("Not overwritten",reply["unwritten"])
+            self.assertEqual(file.read_text("utf8"),words)
+            self.assertEqual(self.detail()["decision"],"answer")
+            file.unlink()
+        # Nothing is lost: the command writes the files later.
+        self.assertEqual(self.cli("answers",rid)["answers"][2]["text"],"rope")
+        self.assertTrue(all(f.exists() for f in self.files()))
+
+    def test_wording_stays(self):
+        rid = self.survey()
+        changed = sample()
+        changed["questions"][0]["options"].reverse()
+        changed["questions"][0]["options"][0]["key"], changed["questions"][0]["options"][1]["key"] = "A", "B"
+        (self.root/"问卷 1.json").write_text(json.dumps(changed),"utf8")
+        self.assertEqual(self.detail()["status"],"changed")
+        self.write("answer",0,{"q-place":{"text":"","choice":["A"]}})
+        self.assertEqual(self.cli("answers",rid)["answers"][0]["chosen"],["The park"])
+
+    def test_audio(self):
+        data = sample()
+        data["questions"][0]["audio"] = "clips/朗读 1.mp3"
+        data["questions"][1]["audio"] = "absent.mp3"
+        clips = self.root/"clips"
+        clips.mkdir()
+        for name in ("朗读 1.mp3","other.mp3"):
+            (clips/name).write_bytes(b"sound")
+        found = self.root/"问卷 1.json"
+        found.write_text(json.dumps(data),"utf8")
+        self.assertEqual(self.cli("add",str(found),"--title","t")["warnings"],["Missing audio: absent.mp3"])
+        base = "/asset/"+self.detail()["key"]+"/"
+        self.assertEqual(self.request(base+quote("clips/朗读 1.mp3"))[:2],(200,b"sound"))
+        self.assertEqual(self.request(base+quote("clips/朗读 1.mp3"),isolated=True)[0],404)
+        for name in ("clips/other.mp3","absent.mp3","问卷 1.json","clips/../问卷 1.json"):
+            self.assertEqual(self.request(base+quote(name))[0],404)
+
+    def test_bad_surveys(self):
+        def broken(change, index=0):
+            data = sample()
+            change(data["questions"][index] if index is not None else data)
+            return data
+        cases = [broken(lambda d: d.update(questions=[]),None), broken(lambda d: d.update(format="review-desk-survey-v9"),None),
+                 broken(lambda q: q.update(id="food")), broken(lambda q: q.update(id="a b")), broken(lambda q: q.update(text=" ")),
+                 broken(lambda q: q.update(type="scale")), broken(lambda q: q.update(options=[])),
+                 broken(lambda q: q["options"][1].update(key="A")), broken(lambda q: q.update(recommend=["Z"])),
+                 broken(lambda q: q.update(recommend=["A","B"])), broken(lambda q: q.update(options=[{"key":"A","text":"x"}]),2)]
+        cases += [broken(lambda q, a=a: q.update(audio=a)) for a in ("../a.mp3","/a.mp3","C:/a.mp3","a.html",".x/a.mp3")]
+        for data in cases:
+            with self.assertRaisesRegex(ValueError,"Survey: "):
+                self.survey(data)
+        with self.assertRaisesRegex(ValueError,"not valid JSON"):
+            self.add("torn.json",b'{"format":"review-desk-survey-v1",')
+        self.assertFalse(self.cli("list","--all"))
+        # Other JSON files, also ones that only mention the format, are plain text as before.
+        self.assertEqual(self.detail(self.add("a.json",b'{"note":"review-desk-survey-v1"}'))["kind"],"text")
+        typo = sample()
+        typo["questions"][0]["recomend"] = ["A"]
+        self.root.joinpath("typo.json").write_text(json.dumps(typo),"utf8")
+        self.assertEqual(self.cli("add",str(self.root/"typo.json"),"--title","t")["warnings"],
+                         ["Unknown field ignored: place.recomend"])
+        self.assertEqual(check(sample()),sample())
+
+    def test_damaged_survey_record(self):
+        self.survey()
+        raw = self.store.log.read_text("utf8")
+        self.store.log.write_text(raw.replace('"type": "single"','"type": "other"'),"utf8")
+        with self.assertRaises(Damaged):
+            self.cli("list")
+
+    def test_chinese_copy(self):
+        self.store.cfg["language"] = "zh"
+        self.survey()
+        self.write("answer",0,{"q-place":{"text":"看天气","choice":["A"]}})
+        text = self.files()[1].read_text("utf8")
+        self.assertTrue(all(part in text for part in ("(推荐)","你说:","_没答_")))
+
+
 @unittest.skipUnless(shutil.which("node"), "Node.js is only used here, to exercise web/app.js")
-class PageTest(Fixture):
+class PageTest(SurveyFixture):
     """Queue and conflict logic of the page itself, driven without a browser."""
 
     def page(self, name):
@@ -754,3 +902,16 @@ class PageTest(Fixture):
         self.store.log.write_bytes(b"\n".join([lines[0], lines[1][:20], *lines[2:]]))
         with self.assertLogs(level="WARNING"):
             self.page("damaged")
+
+    def test_survey(self):
+        data = sample()
+        data["questions"][0]["recommend"] = ["B"]
+        data["questions"][0]["audio"] = "a b.mp3"
+        self.survey(data)
+        self.page("survey")
+        answers = json.loads(self.files()[0].read_text("utf8"))["answers"]
+        self.assertEqual([(a["choice"],a["text"]) for a in answers],[(["B"],""),(["A","C"],"and tea"),([],"")])
+
+    def test_survey_conflict(self):
+        self.survey()
+        self.page("survey_conflict")

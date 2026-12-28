@@ -401,6 +401,68 @@ const scenarios = {
     assert.deepEqual([second.texts().length,second.boxes().length],[2,1]);
     assert.equal((await server()).decision,"pending");
   },
+  async survey() {
+    const page = open("R-1"), options = () => page.body.all().filter(n => n.className.startsWith("option") && n.tag === "button");
+    const pick = text => options().find(n => n.textContent.includes(text)).onclick();
+    const chosen = () => options().filter(n => n.className.includes("active")).map(n => n.textContent[0]);
+    const visible = label => page.body.all().some(n => n.tag === "button" && !n.hidden && n.textContent === label);
+    await ready(page);
+    // The recommended option comes first, sound never starts by itself and nothing can be handed in yet.
+    assert.deepEqual(options().map(n => n.textContent[0]),["B","A"]);
+    assert(options()[0].textContent.includes("推荐"));
+    const sound = page.body.all().find(n => n.tag === "audio");
+    assert(sound.src.endsWith("/a%20b.mp3") && !sound.autoplay);
+    assert(!visible("交卷") && !visible("通过"));
+    pick("park");
+    pick("lake");
+    assert.deepEqual(chosen(),["B"]);
+    page.click("下一题");
+    pick("Fruit");
+    pick("Lemonade");
+    pick("Sandwiches");
+    pick("Sandwiches");
+    assert.deepEqual(chosen().sort(),["A","C"]);
+    page.type("and tea");
+    await saved();
+    assert.equal((await server()).decision,"pending");
+    page.close();
+    // Half a survey is still there after closing the page.
+    const again = open("R-1");
+    await ready(again);
+    again.click("下一题");
+    assert.equal(again.texts()[0].value,"and tea");
+    again.click("下一题");
+    again.click("看一遍答案");
+    const rows = again.body.all().filter(n => n.className === "option").map(n => n.textContent);
+    assert.equal(rows.length,3);
+    assert(rows[1].includes("A. Fruit\nC. Lemonade\nand tea") && rows[2].includes("没答"));
+    again.click("交卷");
+    await until(() => again.get("filed").textContent.includes("_answers.json"),"files named");
+    assert.equal((await server()).decision,"answer");
+  },
+  async survey_conflict() {
+    const first = open("R-1"), second = open("R-1");
+    const pick = (page,text) => page.body.all().find(n => n.tag === "button" && n.className.startsWith("option") && n.textContent.includes(text)).onclick();
+    await ready(first);
+    await ready(second);
+    for (const page of [first,second]) for (const label of ["下一题","下一题","看一遍答案"]) page.click(label);
+    first.click("交卷");
+    assert(first.alerts[0].includes("一题都没答"));
+    first.body.all().find(n => n.className === "option").onclick();
+    pick(first,"park");
+    await saved();
+    second.type("mine");
+    second.click("交卷");
+    await until(() => second.boxes().length,"conflict");
+    const text = second.boxes()[0].textContent;
+    assert(text.includes("mine") && text.includes("Where should the picnic be?\nA. The park"));
+    await second.click("采用本地修改，并提交「交卷」");
+    await saved();
+    // Applying reads the item again. Where the answers went stays on the page.
+    assert(second.get("filed").textContent.includes("_answers.json"));
+    const item = await server();
+    assert.deepEqual([item.decision,item.notes.whole.text,item.notes["q-place"].choice],["answer","mine",["A"]]);
+  },
   async subfolders() {
     const page = open("R-1");
     await ready(page);

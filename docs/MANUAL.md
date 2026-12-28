@@ -1,4 +1,4 @@
-# review-desk 1.0.3 · 手工验收 / Manual acceptance
+# review-desk 1.1.0 · 手工验收 / Manual acceptance
 
 以下项目要在浏览器中操作。每次改动页面后重做，哪些没手工验过见文末。请用独立测试目录、同一浏览器配置、无声且超过 66 秒的视频。不要用接口测试代替。
 
@@ -15,6 +15,7 @@
 - [ ] AI 读回后，在页面上再存一条批注，然后用先前读到的号跑 done --revision：应被拒绝，这一件仍在 list 里。重新读，用新号能收掉。再写一段只留作草稿，done 能收掉并说明有草稿；保存后这一件重新出现。
 - [ ] 不设 language，分别用中文和英文浏览器打开，按钮跟着变。设成 zh 或 en 后重启，两个浏览器都用设的那种。
 - [ ] 画一个点不写字，点「通过」：弹出提醒，标记还在，结论没变。写一句或点「撤销」后能提交。打开带子文件夹的文件夹，页面上有说明。
+- [ ] 登记一份带声音的问卷：推荐的排第一，声音不自己响。答到一半关掉再打开，答案还在。最后一张卡列出全部答案，没答的标着「没答」。交卷后问卷旁边出现两个答案文件，内容和页面一致。改一题再交，文件跟着变。窄窗口里再看一遍。
 
 These checks require a browser. Repeat them after changing the page. The end of this file says what has not been checked by hand. Use a separate data home, one browser profile and a silent video over 66 seconds long.
 
@@ -31,8 +32,13 @@ These checks require a browser. Repeat them after changing the page. The end of 
 - [ ] After reading the comments, save another one on the page, then run done --revision with the revision read earlier. It is refused and the item stays in list. Read again: the new revision closes it. With only a draft added, done succeeds and mentions the draft, and saving it brings the item back.
 - [ ] Without a language setting, open the page in a Chinese and an English browser. The buttons follow. Set zh or en, restart, and both browsers use it.
 - [ ] Draw a point without words and click Approve. A reminder appears, the mark stays and the decision is unchanged. After writing a comment or clicking Undo it can be submitted. A folder with subfolders shows a notice.
+- [ ] Register a survey with sound. The recommended option comes first and nothing plays by itself. Close it half-way and reopen: the answers are still there. The last card lists all answers and marks open ones. Handing in creates two answer files next to the survey that match the page. Change one answer, hand in again and check the files. Repeat at narrow width.
 
 ## 没手工验过的 / Not checked by hand
+
+1.1.0 只手工走过问卷那一条，用的是静音的声音文件，没点播放，也没在真手机上试。其余各条仍如下面所说。
+
+For version 1.1.0 only the survey check was done by hand, with a silent sound file that was not played, and not on a real phone. For all other checks the following still applies.
 
 1.0.3 没有在真浏览器里走过这张单子，这一版的改动（done、语言、空标记提醒、子文件夹说明、换记录文件后留下的字）只过了自动测试；图的四角、窄窗口、放大后画框、播放中锁时间和整轮 README 流程也没有手工验过。
 

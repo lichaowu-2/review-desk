@@ -1,4 +1,4 @@
-"""review-desk 1.0.3 — command line entry point."""
+"""review-desk 1.1.0 — command line entry point."""
 import argparse
 import json
 import os
@@ -6,10 +6,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+import survey
 from server import public, serve
-from storage import Store, children, config, kind, lookup, subfolders
+from storage import BASE, Store, children, config, kind, lookup, subfolders
 
-VERSION = "1.0.3"
+VERSION = "1.1.0"
 MESSAGES = {
     "zh": {"writing": "还在写", "changed": "登记以后文件变过，批注可能对不上",
            "left": "已收掉。还有没定稿的草稿，定稿后这一件会重新出现在 list 里",
@@ -39,6 +40,11 @@ def formatted(notes, labels):
 
 def describe(item, text):
     row = dict(public(item), notes=formatted(item["notes"], item["labels"]))
+    if item["kind"] == "survey":
+        # Answers read better beside their questions than as notes.
+        row["notes"].clear()
+        if item["decision"] == "answer":
+            row.update(answers=survey.answers(item), comment=item["notes"].get("whole", {}).get("text", ""))
     if row["writing"]:
         row["draft_status"] = text["writing"]
     return row
@@ -77,6 +83,8 @@ def execute(store, args):
         if cmd == "done" and store.snapshot()[0][e["id"]]["drafts"]:
             result["draft_status"] = text["left"]
         return result
+    if cmd == "answers":
+        return store.export(args.id)
     items, events = store.snapshot()
     if cmd == "list":
         rows = []
@@ -96,7 +104,7 @@ def execute(store, args):
                 continue
             row = {k: v for k, v in e.items() if k not in ("uid", "changes", "item", "published")}
             if "item" in e:
-                row["item"] = {k: v for k, v in e["item"].items() if k not in ("fingerprint", "key")}
+                row["item"] = {k: v for k, v in e["item"].items() if k not in ("fingerprint", "key", "survey")}
             if "published" in e:
                 row["published"] = formatted(e["published"], item["labels"])
             if "changes" in e:
@@ -119,7 +127,7 @@ def parser():
     p.add_argument("--version", action="version", version=VERSION)
     p.add_argument("--json", action="store_true")
     commands = p.add_subparsers(dest="command", required=True)
-    for name in ("serve", "demo", "list", "add", "show", "events", "withdraw", "done"):
+    for name in ("serve", "demo", "list", "add", "show", "events", "answers", "withdraw", "done"):
         sub = commands.add_parser(name)
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         if name == "add":
@@ -131,7 +139,7 @@ def parser():
             group = sub.add_mutually_exclusive_group()
             group.add_argument("--all", action="store_true")
             group.add_argument("--pending", action="store_true")
-        if name in ("show", "events", "withdraw", "done"):
+        if name in ("show", "events", "answers", "withdraw", "done"):
             sub.add_argument("id")
         if name == "withdraw":
             sub.add_argument("--reason", required=True)
@@ -165,6 +173,10 @@ def main():
                     path.write_text(f"Sample {index+1}\n{title}", encoding="utf8")
                     demo.write("add", source=str(path), title=title, ask="Check wording",
                                project="项目 A" if index else "项目 B", by="成员 1")
+                sample = Path(tmp) / "survey.json"
+                sample.write_bytes((BASE / "examples" / "survey.json").read_bytes())
+                demo.write("add", source=str(sample), title="Picnic survey", ask="Answer what you can",
+                           project="项目 A", by="成员 2")
                 serve(demo, report, free=True)
             return
         store = Store(home)

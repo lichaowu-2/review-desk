@@ -1,10 +1,10 @@
-# review-desk 1.0.3
+# review-desk 1.1.0
 
 We use this review workflow ourselves and have put it on GitHub for anyone who finds it useful. Maintenance is occasional. We do not accept pull requests. This implementation is new and has not seen long-term use by us.
 
-[中文版](README.zh-CN.md) · [Adapting](docs/ADAPTING.md) · [Manual checks](docs/MANUAL.md)
+[中文版](README.zh-CN.md) · [Adapting](docs/ADAPTING.md) · [Reviewing covers](docs/COVER_REVIEW.md) · [Manual checks](docs/MANUAL.md)
 
-Queue local images, video, sound, text, folders, web pages and HTTP(S) links. A person reviews them in a browser. An assistant reads finalized comments and decisions from the command line. Assets stay where they are. The desk never edits or copies them.
+Queue local images, video, sound, text, folders, web pages, HTTP(S) links and surveys. A person reviews them in a browser. An assistant reads finalized comments and decisions from the command line. Assets stay where they are. The desk never edits or copies them. The only files it writes beside them are the answers to a survey.
 
 ## Run
 
@@ -52,15 +52,61 @@ All commands accept `--json`. Default output is indented JSON. Commands work wit
 
 Typing saves locally immediately and queues a draft after about 1.5 seconds. Save comments, Approve and Return finalize all drafts for that item. Time uses m:ss.mmm, for example 1:05.250. Pause video to mark the picture. Inputs lock a timestamp at the first character. Conflicts are checked across the entire item. Compare both versions before choosing. Until you choose, further edits join the same conflict box, and Save, Approve or Return says beside the buttons that it was not submitted. Text over 100,000 characters stays in the browser until shortened. Reopen the same browser profile and address to retry interrupted submissions. If the ID has come to mean another item, because the log was replaced, the unsent text stays in a box on the page and is never submitted to the new item. The same happens to text left unsent by a version before 1.0.3, even if the log is the same: copy it from the box and enter it again. Keep browser storage enabled and avoid clearing it while work is pending.
 
+## Surveys
+
+When an assistant needs several decisions, a survey is quicker to answer than a page of text. Each question is one card with big buttons. The recommended option comes first. The reviewer picks one or several options, writes in their own words, or both.
+
+Save this as `questions.json`. [examples/survey.json](examples/survey.json) is a longer sample, and the demo contains it.
+
+```json
+{
+  "format": "review-desk-survey-v1",
+  "intro": "One question about a picnic.",
+  "questions": [
+    {
+      "id": "place",
+      "text": "Where should the picnic be?",
+      "type": "single",
+      "options": [
+        {"key": "A", "text": "The park", "detail": "Ten minutes on foot"},
+        {"key": "B", "text": "The lake"}
+      ],
+      "recommend": ["A"],
+      "reason": "Everyone can get there.",
+      "audio": "clips/place.mp3"
+    }
+  ]
+}
+```
+
+```sh
+python -B review_desk.py add questions.json --title "Picnic" --ask "Answer what you can"
+```
+
+- `type` is `single`, `multi` or `text`. A text question has no options. `id` uses letters, digits, `-` and `_`, and is different for each question.
+- Optional: `intro`, `detail` (on questions and options), `recommend` with `reason`, and `audio`.
+- `audio` is a sound file you made yourself, for example the question read aloud, given relative to the survey file. The page shows a player and never starts it by itself. If you read the options aloud, read the recommended ones first, as the page shows them.
+- add refuses a survey with a mistake and names the question. Unknown fields and missing sound files are listed in `warnings`.
+
+Answers are kept as a draft while the reviewer works, so a half-finished survey can be closed and continued later. The last card lists every answer. Hand in finalizes them. Questions may be left open and are then marked as not answered. Changing an answer and handing in again replaces the result.
+
+Handing in writes two files next to the survey: `questions_answers.json` for programs and `questions_answers.md` for people. A file of that name that is not an answer file is never overwritten. The answers are also in the log and appear in list and show. If the files could not be written, the page says why. Then run:
+
+```sh
+python -B review_desk.py answers R-1
+```
+
+The questions are stored in the log at registration, so answers always belong to the wording that was shown. After changing the file, register it again with `--prev`. Both registrations write to the same answer files, and the last one handed in wins. Use a new file name to keep both. Sound files are not copied. Leave them where they are until the survey is answered.
+
 ## Prompt for an assistant
 
 Replace <FOLDER> with the full path of this directory.
 
-> The program is at <FOLDER>/review_desk.py. Run it from any directory with python -B "<FOLDER>/review_desk.py" followed by a command. Register completed work with add and a title. Read finalized feedback with list --json and remember the revision of each item you read. Refer to comments by item ID and no. After revising, register a new file with add --prev and the previous ID, then use done with the handled ID and --revision followed by the revision you read. If done refuses, new feedback has arrived: read the item again with show, handle it, then use done with the revision shown there. Leave comments and decisions to the reviewer.
+> The program is at <FOLDER>/review_desk.py. Run it from any directory with python -B "<FOLDER>/review_desk.py" followed by a command. Register completed work with add and a title. Read finalized feedback with list --json and remember the revision of each item you read. Refer to comments by item ID and no. After revising, register a new file with add --prev and the previous ID, then use done with the handled ID and --revision followed by the revision you read. If done refuses, new feedback has arrived: read the item again with show, handle it, then use done with the revision shown there. Leave comments and decisions to the reviewer. If you need several decisions at once, register a survey as described under Surveys in the README and read `answers` with list --json after it was handed in. Never answer it yourself.
 
 ## Storage and limits
 
-Data lives in ~/.review-desk unless REVIEW_DESK_HOME points elsewhere. Copy config.example.json to config.json there to customize ports, language, colors and names. Set language to `en` or `zh` to fix it for the page and for the command notices about drafts, changed files and file types. Errors and warnings about references in a web page are always in English. With `auto`, or without the setting, the page follows the browser (Chinese for Chinese browsers, otherwise English) and all command output is in English. The demo uses your language setting too. Restart after editing. An optional absolute root on a project makes new paths within it relative. Update that root after moving the project. The default configuration is used when the file is absent. The append-only events.jsonl contains **plaintext user comments, drafts and file locations**. For a folder or a web page it holds one checksum of all files, not their names; records made before 1.0.3 may still contain the names of files next to a page. Warnings about references in a page leave out login data and everything after `?` or `#`. Secrets in the path itself are not recognized. Records made by earlier builds may still contain login data and queries in the file. The commands leave them out where they can recognize them, but a piece of a `srcset` address that was split at a comma may still be printed. A link you register yourself is kept in full. Back it up privately. The lock file coordinates writers. Pending browser data is also plaintext.
+Data lives in ~/.review-desk unless REVIEW_DESK_HOME points elsewhere. Copy config.example.json to config.json there to customize ports, language, colors and names. Set language to `en` or `zh` to fix it for the page and for the command notices about drafts, changed files and file types. Errors and warnings about references in a web page are always in English. With `auto`, or without the setting, the page follows the browser (Chinese for Chinese browsers, otherwise English) and all command output is in English. The demo uses your language setting too. Restart after editing. An optional absolute root on a project makes new paths within it relative. Update that root after moving the project. The default configuration is used when the file is absent. The append-only events.jsonl contains **plaintext user comments, drafts, surveys with their answers and file locations**. Answer files are plaintext too. For a folder or a web page it holds one checksum of all files, not their names; records made before 1.0.3 may still contain the names of files next to a page. Warnings about references in a page leave out login data and everything after `?` or `#`. Secrets in the path itself are not recognized. Records made by earlier builds may still contain login data and queries in the file. The commands leave them out where they can recognize them, but a piece of a `srcset` address that was split at a comma may still be printed. A link you register yourself is kept in full. Back it up privately. The lock file coordinates writers. Pending browser data is also plaintext.
 
 Only loopback is supported. Ports default to 8765 and 8766. **A reviewed web page can access the network and read its whole served folder**, including sibling files. Use a dedicated folder and never register untrusted pages. The same caution applies to SVG and folders. Isolation prevents a reviewed page from approving work through the desk. It cannot stop local programs. An assistant with filesystem access can edit the log directly. There are no accounts, multi-user permissions or automatic verdicts.
 
@@ -83,9 +129,15 @@ If the whole file is unreadable, restore a backup. Forget the revisions noted be
 
 ## Verification
 
-Run `python -B -m unittest discover -s tests -v`. If Node.js is installed, the suite also exercises the logic of web/app.js; otherwise those tests are skipped. Version 1.0.3 was tested on Windows with Python 3.11, 3.13 and 3.14, and its page changes only with the Node.js tests, not in a real browser. Earlier versions were tested on Windows with Python 3.11 to 3.14. Their browser interaction was tested on Windows in one Chromium-based browser only, not in Chrome, Edge, Firefox or Safari themselves, and not on a phone. macOS, Linux, Python 3.9 and 3.10 are untested. See the manual checklist above.
+Run `python -B -m unittest discover -s tests -v`. If Node.js is installed, the suite also exercises the logic of web/app.js; otherwise those tests are skipped. Version 1.1.0 was tested on Windows with Python 3.11, 3.13 and 3.14, its page logic with 3.14 only. One survey was also answered by hand in one Chromium-based browser, at desktop size and at an emulated phone size. Version 1.0.3 was tested on Windows with Python 3.11, 3.13 and 3.14, and its page changes only with the Node.js tests, not in a real browser. Earlier versions were tested on Windows with Python 3.11 to 3.14. Their browser interaction was tested on Windows in one Chromium-based browser only, not in Chrome, Edge, Firefox or Safari themselves, and not on a phone. macOS, Linux, Python 3.9 and 3.10 are untested. See the manual checklist above.
 
 ## Changes
+
+**1.1.0**
+
+- Surveys: one question per card, with recommendations, free text, optional sound and answer files next to the survey. New command `answers`.
+- Added [a guide to reviewing covers](docs/COVER_REVIEW.md).
+- Existing logs work as before. Once a survey is registered, version 1.0.3 and earlier stop on that log as damaged. Keep a backup if you may want to go back.
 
 **1.0.3**
 

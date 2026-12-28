@@ -19,6 +19,7 @@ let t = strings[browserLanguage()], config, token, prefix, items = [], serial;
 let current, model, editor, buffer, revision, base, busy = false, sequence = 0;
 let held = {}, denied = null;
 const tab = uuid();
+let place = {id:"",index:0};  // The card that is open, kept when the item is read again.
 const media = new Map(), titles = new Map(), boxes = new Map(), editors = new Map();
 const offline = () => $("network").textContent = t.offline;
 
@@ -73,6 +74,7 @@ function pending() {
     .map(k => JSON.parse(localStorage.getItem(k))).filter(Boolean)
     .sort((a,b) => a.created - b.created || a.revision - b.revision);
 }
+const verb = op => op === "answer" ? t.handIn : t[op];
 const load = uid => JSON.parse(localStorage.getItem(prefix + uid));
 const drop = uid => localStorage.removeItem(prefix + uid);
 function persist(task) {
@@ -110,15 +112,16 @@ function issue(uid) {
     drawn = state;
     const server = task.current;
     const labels = server?.labels || (current?.id === task.id ? current.labels : {});
-    title.textContent = task.id + " · " + t[task.op] + " · " + reason(task);
-    mine.textContent = summary(task.changes,labels) || t.nothing;
+    const survey = server?.survey || (current?.id === task.id ? current.survey : null);
+    title.textContent = task.id + " · " + verb(task.op) + " · " + reason(task);
+    mine.textContent = summary(task.changes,labels,survey) || t.nothing;
     heading.hidden = theirs.hidden = !server;
     if (server) {
       heading.textContent = t.theirs + " · " + t[server.decision];
-      theirs.textContent = summary({...server.notes,...server.drafts},labels);
+      theirs.textContent = summary({...server.notes,...server.drafts},labels,survey);
     }
     keep.hidden = task.error === "long" || task.error === "Different item";
-    keep.textContent = !server ? t.retry : task.op === "draft" ? t.useMine : t.useMineAnd.replace("{op}",t[task.op]);
+    keep.textContent = !server ? t.retry : task.op === "draft" ? t.useMine : t.useMineAnd.replace("{op}",verb(task.op));
     discard.textContent = server ? t.useServer : t.discard;
   }};
 }
@@ -143,16 +146,23 @@ function status() {
   if (!message) return;
   const task = current && blocked(current.id);
   const verdict = task && (task.current && task.op !== "draft" ? task.op : denied);
-  const text = !task ? "" : (verdict ? t.denied.replace("{op}",t[verdict]) : t.unsaved) +
+  const text = !task ? "" : (verdict ? t.denied.replace("{op}",verb(verdict)) : t.unsaved) +
     (task.current ? t.choose : reason(task));
   if (message.dataset.text === text) return;
   message.dataset.text = text;
   message.replaceChildren(text);
   if (task?.current) message.append(button(t.look,() => window.scrollTo(0,0)));
 }
-function summary(notes, labels) {
-  return Object.entries(notes).map(([id,n]) =>
-    title(id,labels) + " " + (n ? describe(n) + "\n" + n.text : t.remove)).join("\n");
+function summary(notes, labels, survey) {
+  return Object.entries(notes).map(([id,n]) => {
+    const question = survey?.questions.find(q => "q-"+q.id === id);
+    if (question) return question.text + "\n" + (n ? answerText(question,n) : t.unanswered);
+    return title(id,labels) + " " + (n ? describe(n) + "\n" + n.text : t.remove);
+  }).join("\n");
+}
+function answerText(question, note) {
+  const chosen = (question.options || []).filter(o => note?.choice?.includes(o.key)).map(o => o.key+". "+o.text);
+  return [...chosen,note?.text.trim()].filter(Boolean).join("\n");
 }
 function title(id, labels) {
   if (id === "whole") return t.whole;
@@ -248,6 +258,7 @@ async function send(task) {
   }
   if (response.ok) {
     drop(task.uid);
+    if (task.op === "answer") filed(task,await response.json().catch(() => ({})));
     if (current?.id === task.id && task.owner === tab && revision === task.revision+1) {
       if (task.op !== "draft") {
         if (task.op !== "save") current.decision = task.op;
@@ -281,7 +292,7 @@ function filters() {
   for (const name of new Set(items.map(x => x.project).filter(Boolean))) project.add(new Option(name,name));
   project.value = selected;
   if (!decision.length) {
-    for (const key of ["pending","approve","return","all"]) decision.add(new Option(t[key],key));
+    for (const key of ["pending","approve","return","answer","all"]) decision.add(new Option(t[key],key));
     project.onchange = decision.onchange = list;
     $("filters").append(project,decision);
   }
@@ -295,7 +306,8 @@ function metadata(item) {
     tag.style.color = group[label]?.color || "#42576c";
     bar.append(tag);
   }
-  if (item.commented) bar.append(el("small",t.commented));
+  if (item.kind === "survey") bar.append(el("span",t.survey,"tag"));
+  else if (item.commented) bar.append(el("small",t.commented));
   if (item.writing) bar.append(el("small",t.writing));
   if (item.next) bar.append(el("strong",t.newer));
   if (item.missing) bar.append(el("strong",t.gone,"warning"));
@@ -341,7 +353,7 @@ function historyPanel(item) {
   panel.replaceChildren();
   if (item.history.length) panel.append(el("h3",t.history));
   for (const old of item.history) {
-    panel.append(el("strong",old.id+" · "+t[old.decision]),el("pre",summary(old.notes,old.labels)));
+    panel.append(el("strong",old.id+" · "+t[old.decision]),el("pre",summary(old.notes,old.labels,old.survey)));
   }
 }
 async function poll() {
@@ -586,6 +598,113 @@ function asset(item, data, letter) {
   } else panel.append(el("p",data.name+" · "+item.location));
   return panel;
 }
+// Where the answers of a handed-in survey went.
+function filed(task, result) {
+  const text = result.unwritten ? t.unwritten.replace("{id}",task.id)+" "+result.unwritten
+    : result.files ? t.filed+result.files.join("\n") : "";
+  if (matches(task) && place.id === task.id) {
+    place.filed = {text,cls:result.unwritten ? "warning" : ""};
+    drawFiled();
+  } else if (result.unwritten) alert(text);
+}
+function drawFiled() {
+  if (!$("filed") || !place.filed) return;
+  $("filed").textContent = place.filed.text;
+  $("filed").className = place.filed.cls;
+}
+// One question per card and a last card that lists every answer before handing in.
+function cards(item, actions) {
+  const {questions,intro} = item.survey, panel = el("section",null,"panel");
+  if (place.id !== item.id) place = {id:item.id,index:0};
+  const back = button(t.previous,() => show(place.index-1));
+  const next = button(t.next,() => show(place.index+1),"primary");
+  const hand = button(t.handIn,() => submit("answer"),"primary");
+  actions.append(back,next,hand);
+  function answer(id, fields) {
+    const note = {text:"",...model[id],...fields};
+    if (!note.choice?.length) delete note.choice;
+    update(id,note.text.trim() || note.choice ? note : null);
+  }
+  function words(id, label) {
+    const input = el("textarea");
+    input.value = model[id]?.text || "";
+    input.placeholder = label;
+    input.setAttribute("aria-label",label);
+    input.oninput = () => answer(id,{text:input.value});
+    return input;
+  }
+  function choices(q, id) {
+    const box = el("div",null,"options"), recommended = q.recommend || [], drawn = [];
+    const first = o => recommended.includes(o.key) ? 0 : 1;
+    function mark() {
+      for (const [key,node] of drawn) {
+        const on = !!model[id]?.choice?.includes(key);
+        node.className = on ? "option active" : "option";
+        node.setAttribute("aria-pressed",String(on));
+      }
+    }
+    for (const o of [...q.options].sort((a,b) => first(a)-first(b))) {
+      const node = button("",() => {
+        const now = model[id]?.choice || [];
+        const rest = now.filter(k => k !== o.key);
+        answer(id,{choice:now.includes(o.key) ? rest : q.type === "single" ? [o.key] : [...rest,o.key]});
+        mark();
+      });
+      node.append(el("strong",o.key+". "+o.text));
+      if (recommended.includes(o.key)) node.append(el("span",t.recommended,"tag"));
+      if (o.detail) node.append(el("small",o.detail));
+      drawn.push([o.key,node]);
+      box.append(node);
+    }
+    mark();
+    return box;
+  }
+  function question(q) {
+    const id = "q-"+q.id;
+    if (place.index === 0 && intro) panel.append(el("p",intro));
+    panel.append(el("small",(place.index+1)+" / "+questions.length+(q.type === "multi" ? " · "+t.several : "")),el("h3",q.text));
+    if (q.detail) panel.append(el("p",q.detail));
+    if (q.audio) {
+      // Never starts by itself. The reader decides when there is sound.
+      const player = el("audio");
+      player.controls = true;
+      player.preload = "metadata";
+      player.onerror = () => player.replaceWith(el("p",t.failed,"warning"));
+      player.src = "/asset/"+item.key+"/"+q.audio.split("/").map(encodeURIComponent).join("/");
+      media.set("",player);
+      panel.append(player);
+    }
+    if (q.type !== "text") panel.append(choices(q,id));
+    if (q.reason) panel.append(el("p",t.why+q.reason));
+    panel.append(words(id,q.type === "text" ? t.yourAnswer : t.yourWords));
+  }
+  function overview() {
+    panel.append(el("h3",t.overview));
+    questions.forEach((q,index) => {
+      const said = answerText(q,model["q-"+q.id]);
+      const row = button("",() => show(index),"option");
+      row.append(el("strong",(index+1)+". "+q.text),said ? el("span",said) : el("span",t.unanswered,"warning"));
+      panel.append(row);
+    });
+    panel.append(words("whole",t.anything));
+  }
+  function show(index) {
+    media.get("")?.pause?.();
+    media.clear();
+    place.index = Math.max(0,Math.min(questions.length,index));
+    panel.replaceChildren();
+    const last = place.index === questions.length;
+    if (last) overview();
+    else question(questions[place.index]);
+    back.disabled = place.index === 0;
+    next.hidden = last;
+    hand.hidden = !last;
+    next.textContent = place.index === questions.length-1 ? t.toOverview : t.next;
+    window.scrollTo(0,0);
+  }
+  show(place.index);
+  return panel;
+}
 function letters(n) {
   return (n >= 26 ? letters(Math.floor(n/26)-1) : "") + String.fromCharCode(65+n%26);
 }
@@ -605,6 +724,7 @@ function submit(op) {
   }
   if (unwritten()) return;
   if (op === "return" && !Object.values(model).some(n => n && n.text.trim())) return alert(t.required);
+  if (op === "answer" && !Object.values(model).some(n => n && (n.text.trim() || n.choice))) return alert(t.noAnswer);
   // A decision covers every comment on screen, including ones stored earlier. If another
   // window changed them since, the conflict box must show and apply this screen’s text.
   enqueue(op,{...model});
@@ -614,6 +734,7 @@ async function openItem(id) {
   const detail = $("detail");
   current = buffer = denied = null;
   held = {};
+  for (const player of media.values()) player.pause?.();
   media.clear();
   titles.clear();
   editors.clear();
@@ -654,7 +775,7 @@ async function openItem(id) {
     head.id = "heading";
     detail.append(head);
     updateHeading(item);
-    if (item.status !== "missing") {
+    if (item.status !== "missing" && !item.survey) {
       if (item.files) {
         let index = 0;
         if (item.subfolders.length) {
@@ -664,21 +785,29 @@ async function openItem(id) {
       }
       else detail.append(asset(item,item));
     }
-    editor = el("section",null,"panel");
-    editor.append(el("h3",t.notes));
-    addEditor("whole",model.whole || {text:""});
-    for (const [key,note] of Object.entries(model)) if (key !== "whole" && note) addEditor(key,note);
     const actions = el("div",null,"actions");
+    if (item.survey) {
+      const result = el("p");
+      result.id = "filed";
+      detail.append(result,cards(item,actions));
+      drawFiled();
+    } else {
+      editor = el("section",null,"panel");
+      editor.append(el("h3",t.notes));
+      addEditor("whole",model.whole || {text:""});
+      for (const [key,note] of Object.entries(model)) if (key !== "whole" && note) addEditor(key,note);
+      detail.append(editor);
+    }
     const msg = el("small");
     msg.id = "message";
-    for (const op of ["save","approve","return","pending"]) {
+    if (!item.survey) for (const op of ["save","approve","return","pending"]) {
       actions.append(button(t[op],() => submit(op),op === "approve" ? "primary" : op === "return" ? "danger" : ""));
     }
     actions.append(msg);
     const previous = el("section",null,"panel");
     previous.id = "history";
     previous.hidden = !item.history.length;
-    detail.append(editor,previous,actions);
+    detail.append(previous,actions);
     historyPanel(item);
     status();
   } catch (error) {

@@ -21,7 +21,7 @@ MIME = dict(zip(
 def public(item, detail=False):
     hidden = {"fingerprint", "key", "settled", "retracted"}
     if not detail:
-        hidden.update(("notes", "drafts", "labels"))
+        hidden.update(("notes", "drafts", "labels", "survey"))
     return dict({k: v for k, v in item.items() if k not in hidden},
                 writing=bool(item["drafts"]), commented=bool(item["notes"]))
 
@@ -37,10 +37,12 @@ def resolve_asset(store, item, parts, isolated):
     if not visible(source):
         raise ValueError("Hidden source")
     root = source if cat == "folder" else source.parent
-    if cat not in ("folder", "web") and parts != [source.name]:
+    if cat not in ("folder", "web", "survey") and parts != [source.name]:
         raise ValueError("Invalid file")
-    if not isolated and (cat == "web" or len(parts) != 1 or kind(parts[-1]) not in ("image", "video", "audio", "text")):
+    if not isolated and (cat == "web" or (len(parts) != 1 and cat != "survey") or kind(parts[-1]) not in ("image", "video", "audio", "text")):
         raise ValueError("Invalid media")
+    if cat == "survey" and "/".join(parts) not in [q.get("audio") for q in item["survey"]["questions"]]:
+        raise ValueError("Not part of the survey")
     target = root
     for part in parts:
         target = target / part
@@ -135,12 +137,19 @@ class Handler(BaseHTTPRequestHandler):
         if size < 0:
             raise ValueError("Missing content length")
         data = json.loads(self.rfile.read(size))
-        if not isinstance(data, dict) or data.get("op") not in ("save", "approve", "return", "pending", "draft"):
+        if not isinstance(data, dict) or data.get("op") not in ("save", "approve", "return", "pending", "draft", "answer"):
             raise ValueError("Invalid action")
         event = self.server.store.write(data["op"], data["id"], uid=data["uid"],
                                         revision=data["revision"], changes=data["changes"], key=data.get("key"),
                                         **({"base": data["base"]} if "base" in data else {}))
-        self.reply({"number": event["number"]})
+        result = {"number": event["number"]}
+        if data["op"] == "answer":
+            # The answers are safe in the log by now, so a failure here must not look like a refusal.
+            try:
+                result["files"] = self.server.store.export(data["id"])["files"]
+            except (OSError, ValueError) as err:
+                result["unwritten"] = str(err)
+        self.reply(result)
 
     def get(self):
         store = self.server.store
@@ -167,7 +176,8 @@ class Handler(BaseHTTPRequestHandler):
                 while obj["prev"]:
                     obj = items[obj["prev"]]
                     result["history"].append(dict(id=obj["id"], decision=obj["decision"],
-                                                  notes=obj["notes"], labels=obj["labels"]))
+                                                  notes=obj["notes"], labels=obj["labels"],
+                                                  survey=obj.get("survey")))
                 return self.reply(result)
         if route.startswith("/asset/"):
             parts = route.split("/")

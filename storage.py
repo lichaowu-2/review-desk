@@ -12,6 +12,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import survey
+
 BASE = Path(__file__).resolve().parent
 TYPES = {
     "image": "jpg jpeg png gif webp avif bmp",
@@ -195,11 +197,13 @@ class Damaged(ValueError):
                          "See 'Repairing the log' in README.md")
 
 
-def validate(note, item):
+def validate(key, note, item):
     if not isinstance(note, dict) or not isinstance(note.get("text"), str):
         raise ValueError("Invalid note")
     if len(note["text"]) > 100000:
         raise ValueError("Maximum 100000 characters")
+    if item["kind"] == "survey":
+        return survey.validate(key, note, item["survey"])
     if note.keys() - {"text", "file", "start", "end", "mark"}:
         raise ValueError("Unknown note field")
     category = item["kind"]
@@ -245,14 +249,16 @@ def check_event(items, e):
     if op == "add":
         obj = e["item"]
         texts = [e["id"], e["at"], *(obj[k] for k in ("title", "project", "by", "ask", "key", "path"))]
-        if e["id"] in items or obj["kind"] not in (*TYPES, "folder", "url", "other"):
+        if e["id"] in items or obj["kind"] not in (*TYPES, "folder", "url", "other", "survey"):
             raise ValueError("Invalid registration")
         if obj["kind"] != "url" and (type(obj["relative"]) is not bool or "fingerprint" not in obj):
             raise ValueError("Invalid registration")
         texts.extend(obj.get("warnings", []))
+        if obj["kind"] == "survey":
+            survey.check(obj["survey"])
     elif op == "withdraw":
         texts = [e["reason"]]
-    elif op in ("draft", "save", "approve", "return", "pending"):
+    elif op in ("draft", "save", "approve", "return", "pending", "answer"):
         notes = [n for n in e["changes"].values() if n is not None]
         if op != "draft":
             notes.extend(e["published"].values())
@@ -294,7 +300,7 @@ def apply_event(items, e):
     item["drafts"].update(e["changes"])
     # Short numbers follow first appearance in the log, so a removed one is never reused.
     for key, note in e["changes"].items():
-        if key != "whole" and note is not None:
+        if key != "whole" and note is not None and item["kind"] != "survey":
             item["labels"].setdefault(key, len(item["labels"]) + 1)
     if op != "draft":
         item["settled"] = item["revision"]  # Last revision that a reader of finalized feedback must have seen.
@@ -305,11 +311,13 @@ def apply_event(items, e):
             # Taking a decision back is news for whoever read it.
             item["retracted"] = op == "pending" and (item["retracted"] or item["decision"] != "pending")
             item["decision"] = op
+        if op == "answer":
+            item["answered"] = e["at"]
 
 
 def merged(item, changes):
     return {k: v for k, v in {**item["notes"], **item["drafts"], **changes}.items()
-            if v and v["text"].strip()}
+            if v and (v["text"].strip() or v.get("choice"))}
 
 
 def lookup(items, rid):
@@ -395,12 +403,18 @@ class Store:
                     if not visible(p) or not (p.is_file() or p.is_dir()):
                         raise ValueError("Unsupported path")
                     cat = "folder" if p.is_dir() else kind(p)
+                    questions = survey.load(p) if cat == "text" else None
+                    if questions:
+                        # Kept in the log, so answers always belong to the wording that was shown.
+                        cat, obj["survey"] = "survey", questions
                     root = self.root(obj)
                     rel = root is not None and p.is_relative_to(root)
                     obj.update(path=str(p.relative_to(root) if rel else p), relative=rel,
                                kind=cat, fingerprint=fingerprint(p, cat))
                     if cat == "web":
                         obj["warnings"] = warnings(p)
+                    if questions:
+                        obj["warnings"] = survey.notices(questions, p.parent)
                 e["item"] = obj
             else:
                 item = lookup(items, rid)
@@ -425,7 +439,8 @@ class Store:
                                          "then use done with the revision shown there")
                     e["revision"] = seen
                 else:
-                    if op not in ("draft", "save", "approve", "return", "pending"):
+                    if op not in (("draft", "answer") if item["kind"] == "survey" else
+                                  ("draft", "save", "approve", "return", "pending")):
                         raise ValueError("Invalid action")
                     uid = args.get("uid")
                     if not isinstance(uid, str) or not re.fullmatch(r"[\w-]{1,100}", uid):
@@ -443,12 +458,14 @@ class Store:
                         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key) or key in ("constructor", "__proto__"):
                             raise ValueError("Invalid note ID")
                         if note is not None:
-                            validate(note, item)
+                            validate(key, note, item)
                     e.update(uid=uid, changes=changes)
                     if op != "draft":
                         e["published"] = merged(item, changes)
                         if op == "return" and not e["published"]:
                             raise ValueError("A comment is required")
+                        if op == "answer" and not e["published"]:
+                            raise ValueError("An answer is required")
             e["id"] = rid
             prefix = ABANDONED if raw and not raw.endswith(b"\n") else b""
             with self.log.open("ab") as out:
@@ -456,6 +473,14 @@ class Store:
                 out.flush()
                 os.fsync(out.fileno())
             return e
+
+    def export(self, rid):
+        """Write the answer files of a survey from the log. Safe to repeat."""
+        with locked(self.home):
+            item = lookup(self.read()[0], rid)
+            if item["kind"] != "survey" or item["decision"] != "answer":
+                raise ValueError(f"{rid} has no survey answers that were handed in")
+            return survey.export(item, self.path(item), self.cfg["language"])
 
     def root(self, item):
         root = self.cfg["projects"].get(item["project"], {}).get("root")
