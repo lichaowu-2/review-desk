@@ -1,10 +1,12 @@
 # review-desk 1.2.0
 
-We use this review workflow ourselves and have put it on GitHub for anyone who finds it useful. Maintenance is occasional. We do not accept pull requests. This implementation is new and has not seen long-term use by us.
+**Your AI keeps handing you things to check: images, videos, pages, drafts, questions. They end up scattered across folders and chat. review-desk puts them in one browser page for you, and the AI reads back your comments and decisions.**
 
-[中文版](README.zh-CN.md) · [Adapting](docs/ADAPTING.md) · [Reviewing covers](docs/COVER_REVIEW.md) · [Manual checks](docs/MANUAL.md)
+Needs Python 3.9+ (standard library only, nothing to install) and a browser · [中文版](README.zh-CN.md) · [Adapting](docs/ADAPTING.md) · [Reviewing covers](docs/COVER_REVIEW.md) · [Manual checks](docs/MANUAL.md)
 
 Queue local images, video, sound, text, folders, web pages, HTTP(S) links and surveys. A person reviews them in a browser. An assistant reads finalized comments and decisions from the command line. Assets stay where they are. The desk never edits or copies them. The only files it writes beside them are the answers to a survey.
+
+We use this review workflow ourselves and have put it on GitHub for anyone who finds it useful. Maintenance is occasional. We do not accept pull requests. This implementation is new and has not seen long-term use by us.
 
 ## Run
 
